@@ -15,8 +15,11 @@
  * config, or --radio FILE; otherwise ~/.config/divan/radio.m3u,
  * ~/gaming-radio.m3u, ~/Music/gaming-radio.m3u, ~/radio.m3u are
  * tried). Stations appear under Radio + per-group rail entries with
- * generated tile graphics (or a local tvg-logo file when the playlist
- * names one). Playback is mpv (mpv_bin= in config): A/Enter plays or
+ * generated tile graphics (or a tvg-logo image when the playlist
+ * names one: local files load directly, http(s) logos are fetched
+ * with curl into ~/.cache/divan/logos/ in the background and swap in
+ * when they land; radio_logos=0 in config disables fetching).
+ * Playback is mpv (mpv_bin= in config): A/Enter plays or
  * pauses the focused station, B/Esc stops playback before going
  * back, LT/RT (or +/-) volume, Space pause/resume. Launching a game
  * stops the radio.
@@ -106,6 +109,7 @@ typedef struct {
     char *font_path;      /* NULL = search */
     char *radio_playlist; /* .m3u path, NULL = auto-discover */
     char *mpv_bin;        /* mpv */
+    int radio_logos;      /* fetch tvg-logo URLs with curl */
     int fullscreen;
     int tile_w;           /* cover tile width px at 1080p scale */
 } Config;
@@ -128,6 +132,7 @@ static void config_defaults(Config *c) {
     c->font_path = NULL;
     c->radio_playlist = NULL;
     c->mpv_bin = xstrdup("mpv");
+    c->radio_logos = 1;
     c->fullscreen = 1;
     c->tile_w = 220;
 }
@@ -168,6 +173,7 @@ static void config_load(Config *c) {
             free(c->radio_playlist);
             c->radio_playlist = NULL;
         }
+        if (!strcmp(key, "radio_logos")) c->radio_logos = atoi(val);
         if (!strcmp(key, "fullscreen")) c->fullscreen = atoi(val);
         if (!strcmp(key, "tile_w")) c->tile_w = atoi(val);
     }
@@ -187,7 +193,7 @@ typedef struct Game {
     int is_retroarch;
     char *ra_core, *ra_content;
     int is_radio;
-    char *radio_url, *radio_group;
+    char *radio_url, *radio_group, *radio_logo_url;
     char *art_path;       /* resolved coverart file or NULL */
     SDL_Texture *tex;     /* cover texture (LRU cached) */
     SDL_Texture *label;   /* name label texture */
@@ -454,6 +460,113 @@ static char *extinf_attr(const char *line, const char *attr) {
     return xstrndup(p, (size_t)(end - p));
 }
 
+
+/* tvg-logo caching: http(s) logos are fetched with curl into
+ * ~/.cache/divan/logos/<url-hash>.<ext>, at most 4 at a time, in the
+ * background. A station shows its generated tile until the logo
+ * lands, then swaps. Cache hits load immediately, including --dump. */
+static char *logo_cache_dir(void) {
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    char buf[1100];
+    if (xdg && *xdg) snprintf(buf, sizeof buf, "%s/divan/logos", xdg);
+    else snprintf(buf, sizeof buf, "%s/.cache/divan/logos", home_dir());
+    return xstrdup(buf);
+}
+static char *logo_cache_path(const char *url) {
+    unsigned long hash = 5381;
+    for (const char *p = url; *p; p++) hash = hash * 33 + (unsigned char)*p;
+    const char *ext = ".img";
+    const char *dot = strrchr(url, '.');
+    if (dot && (!strcasecmp(dot, ".png") || !strcasecmp(dot, ".jpg") ||
+                !strcasecmp(dot, ".jpeg")))
+        ext = dot;
+    char *dir = logo_cache_dir();
+    char buf[1300];
+    snprintf(buf, sizeof buf, "%s/%016lx%s", dir, hash, ext);
+    free(dir);
+    return xstrdup(buf);
+}
+typedef struct {
+    pid_t pid;
+    int game_idx;
+    char *tmp_path, *final_path;
+} LogoFetch;
+static LogoFetch logo_fetches[64];
+static int nlogo_fetches = 0;
+static int logo_tried[4096]; /* game indices already attempted this run */
+
+static void logos_kick(const Config *c) {
+    if (!c->radio_logos || !bin_found("curl")) return;
+    int active = 0;
+    for (int i = 0; i < nlogo_fetches; i++)
+        if (logo_fetches[i].pid > 0) active++;
+    for (int i = 0; i < ngames && active < 4; i++) {
+        Game *g = &games[i];
+        if (!g->is_radio || !g->radio_logo_url || g->art_path) continue;
+        if (i < 4096 && logo_tried[i]) continue;
+        if (nlogo_fetches >= 64) return;
+        char *final_path = logo_cache_path(g->radio_logo_url);
+        if (file_exists(final_path)) {
+            g->art_path = final_path;
+            continue;
+        }
+        char *dir = logo_cache_dir();
+        char cmd[1400];
+        snprintf(cmd, sizeof cmd, "mkdir -p '%s'", dir);
+        if (system(cmd) != 0) {}
+        free(dir);
+        char tmp_path[1400];
+        snprintf(tmp_path, sizeof tmp_path, "%s.part%ld", final_path,
+                 (long)getpid());
+        pid_t pid = fork();
+        if (pid == 0) {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+            }
+            execlp("curl", "curl", "-fsSL", "--max-time", "20",
+                   "-A", "divan radio logo fetch", "-o", tmp_path,
+                   g->radio_logo_url, (char *)NULL);
+            _exit(127);
+        }
+        if (pid < 0) {
+            free(final_path);
+            return;
+        }
+        if (i < 4096) logo_tried[i] = 1;
+        logo_fetches[nlogo_fetches].pid = pid;
+        logo_fetches[nlogo_fetches].game_idx = i;
+        logo_fetches[nlogo_fetches].tmp_path = xstrdup(tmp_path);
+        logo_fetches[nlogo_fetches].final_path = final_path;
+        nlogo_fetches++;
+        active++;
+    }
+}
+
+/* reap finished logo fetches; swap art in; start queued ones */
+static void logos_poll(const Config *c) {
+    int changed = 0;
+    for (int i = 0; i < nlogo_fetches; i++) {
+        LogoFetch *lf = &logo_fetches[i];
+        if (lf->pid <= 0) continue;
+        int status = 0;
+        if (waitpid(lf->pid, &status, WNOHANG) != lf->pid) continue;
+        lf->pid = -1;
+        changed = 1;
+        struct stat st;
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+            stat(lf->tmp_path, &st) == 0 && st.st_size > 0 &&
+            rename(lf->tmp_path, lf->final_path) == 0) {
+            if (lf->game_idx < ngames && !games[lf->game_idx].art_path)
+                games[lf->game_idx].art_path = xstrdup(lf->final_path);
+        } else {
+            unlink(lf->tmp_path);
+        }
+    }
+    if (changed) logos_kick(c);
+}
+
 static int load_radio_playlist(const Config *c) {
     char *path = NULL;
     if (c->radio_playlist && *c->radio_playlist) {
@@ -533,9 +646,17 @@ static int load_radio_playlist(const Config *c) {
         }
         g->runner = xstrdup("mpv");
         if (pend_logo && *pend_logo) {
-            char *logo = expand_home(pend_logo);
-            if (file_exists(logo)) g->art_path = logo;
-            else free(logo);
+            if (!strncasecmp(pend_logo, "http://", 7) ||
+                !strncasecmp(pend_logo, "https://", 8)) {
+                g->radio_logo_url = xstrdup(pend_logo);
+                char *cached = logo_cache_path(pend_logo);
+                if (file_exists(cached)) g->art_path = cached;
+                else free(cached);
+            } else {
+                char *logo = expand_home(pend_logo);
+                if (file_exists(logo)) g->art_path = logo;
+                else free(logo);
+            }
         }
         free(pend_group);
         free(pend_logo);
@@ -1957,6 +2078,7 @@ int main(int argc, char **argv) {
             struct timespec ts = {0, 200000000};
             nanosleep(&ts, NULL);
             radio_poll();
+        logos_poll(&cfg);
             if (radio_title[0]) break;
         }
         printf("status: %s  title: %s\n", radio_status,
@@ -1967,6 +2089,23 @@ int main(int argc, char **argv) {
         printf("volume: %d\n", radio_volume);
         radio_stop();
         printf("stopped: pid=%ld idx=%d\n", (long)mpv_pid, radio_idx);
+        logos_kick(&cfg);
+        for (int i = 0; i < 50; i++) {
+            int active = 0;
+            for (int j = 0; j < nlogo_fetches; j++)
+                if (logo_fetches[j].pid > 0) active++;
+            if (!active) break;
+            struct timespec ts = {0, 200000000};
+            nanosleep(&ts, NULL);
+            logos_poll(&cfg);
+        }
+        int logos = 0, remote = 0;
+        for (int i = 0; i < ngames; i++)
+            if (games[i].is_radio && games[i].radio_logo_url) {
+                remote++;
+                if (games[i].art_path) logos++;
+            }
+        printf("logos: %d/%d remote tvg-logos cached\n", logos, remote);
         return mpv_pid == -1 && radio_idx == -1 ? 0 : 1;
     }
 
@@ -2060,6 +2199,7 @@ int main(int argc, char **argv) {
         int n_lutris = load_lutris(&cfg);
         int n_ra = load_retroarch_history(&cfg);
         int n_radio = load_radio_playlist(&cfg);
+        logos_kick(&cfg);
         build_rail();
         fprintf(stderr,
                 "divan: %d lutris games, %d retroarch history entries, "
@@ -2128,6 +2268,7 @@ int main(int argc, char **argv) {
                             load_lutris(&cfg);
                             load_retroarch_history(&cfg);
                             load_radio_playlist(&cfg);
+                            logos_kick(&cfg);
                             build_rail();
                             ui.cat = 0;
                             ui.focus = 0;
@@ -2199,6 +2340,7 @@ int main(int argc, char **argv) {
                         load_lutris(&cfg);
                         load_retroarch_history(&cfg);
                         load_radio_playlist(&cfg);
+                        logos_kick(&cfg);
                         build_rail();
                         ui.cat = 0;
                         ui.focus = 0;

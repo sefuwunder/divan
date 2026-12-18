@@ -40,8 +40,11 @@ With none set, divan tries `~/.config/divan/radio.m3u`,
 `group-title` attributes become rail entries (`Radio: Jazz`, …) in
 playlist order. Each station gets generated tile graphics —
 deterministic gradient, equalizer bars, initials, group band — or a
-local `tvg-logo` image file when the playlist names one (remote logo
-URLs are not fetched; divan has no HTTP client).
+`tvg-logo` image when the playlist names one. Local logo files load
+directly; http(s) logos are fetched with **curl** in the background
+(max 4 at a time) into `~/.cache/divan/logos/` and swap in when they
+land, so the tile shows immediately and the logo appears when ready.
+`radio_logos=0` in config disables fetching.
 
 Playback is **mpv** (`mpv_bin=` in config), controlled over its IPC
 socket: A plays/pauses the focused station, B stops playback before
@@ -100,6 +103,7 @@ retroarch_bin=retroarch
 lutris_bin=lutris
 radio_playlist=~/gaming-radio.m3u
 mpv_bin=mpv
+radio_logos=1
 lutris_data=~/.local/share/lutris
 lutris_config=~/.config/lutris
 retroarch_dir=~/.config/retroarch

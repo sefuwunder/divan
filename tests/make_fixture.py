@@ -67,7 +67,7 @@ with open(os.path.join(ra, "playlists", "content_history.lpl"), "w") as f:
 with open(os.path.join(root, "radio.m3u"), "w") as f:
     f.write("#EXTM3U\n")
     f.write('#EXTINF:-1 group-title="Jazz",SomaFM Sonic Universe\nhttps://ice1.somafm.com/sonicuniverse-128-mp3\n')
-    f.write('#EXTINF:-1 group-title="Jazz",WBGO Jazz 88.3\nhttps://ais-sa8.cdnstream1.com/3629_128.mp3\n')
+    f.write('#EXTINF:-1 group-title="Jazz" tvg-logo="https://example.invalid/wbgo.png",WBGO Jazz 88.3\nhttps://ais-sa8.cdnstream1.com/3629_128.mp3\n')
     f.write('#EXTINF:-1 group-title="News/Talk",Nationwide 90FM (Jamaica)\nhttp://stream.zenolive.com/a3wmsfazfv5tv\n')
     f.write('#EXTINF:-1 group-title="News/Talk",Migrant FM\nhttps://halo.streamerr.co/listen/migrant_fm/radio.mp3\n')
 print("fixture at", root)
