@@ -1,4 +1,4 @@
-/* divan — a couch UI for Lutris runners + RetroArch.
+/* divan — a couch UI for Lutris runners + RetroArch + internet radio.
  *
  * Single C file, SDL2 + sqlite3 + stb_image. Designed for an
  * Xbox controller on a TV: full-screen coverart grid, category rail,
@@ -10,6 +10,16 @@
  * Keys / pad:  D-pad + left stick move, A/Enter launch, B/Esc back,
  * LB/RB (or Tab) switch category, X favorite, Y search, Start quit.
  * Keyboard arrows + Enter/Esc mirror the pad.
+ *
+ * Radio: import an .m3u playlist (setup screen, radio_playlist= in
+ * config, or --radio FILE; otherwise ~/.config/divan/radio.m3u,
+ * ~/gaming-radio.m3u, ~/Music/gaming-radio.m3u, ~/radio.m3u are
+ * tried). Stations appear under Radio + per-group rail entries with
+ * generated tile graphics (or a local tvg-logo file when the playlist
+ * names one). Playback is mpv (mpv_bin= in config): A/Enter plays or
+ * pauses the focused station, B/Esc stops playback before going
+ * back, LT/RT (or +/-) volume, Space pause/resume. Launching a game
+ * stops the radio.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <SDL.h>
@@ -21,7 +31,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -88,6 +104,8 @@ typedef struct {
     char *retroarch_bin;  /* retroarch */
     char *lutris_bin;     /* lutris */
     char *font_path;      /* NULL = search */
+    char *radio_playlist; /* .m3u path, NULL = auto-discover */
+    char *mpv_bin;        /* mpv */
     int fullscreen;
     int tile_w;           /* cover tile width px at 1080p scale */
 } Config;
@@ -108,6 +126,8 @@ static void config_defaults(Config *c) {
     c->retroarch_bin = xstrdup("retroarch");
     c->lutris_bin = xstrdup("lutris");
     c->font_path = NULL;
+    c->radio_playlist = NULL;
+    c->mpv_bin = xstrdup("mpv");
     c->fullscreen = 1;
     c->tile_w = 220;
 }
@@ -136,12 +156,18 @@ static void config_load(Config *c) {
             {"retroarch_bin", &c->retroarch_bin},
             {"lutris_bin", &c->lutris_bin},
             {"font", &c->font_path},
+            {"radio_playlist", &c->radio_playlist},
+            {"mpv_bin", &c->mpv_bin},
         };
         for (size_t i = 0; i < sizeof strs / sizeof *strs; i++)
             if (!strcmp(key, strs[i].k)) {
                 free(*strs[i].dst);
                 *strs[i].dst = xstrdup(val);
             }
+        if (c->radio_playlist && !*c->radio_playlist) {
+            free(c->radio_playlist);
+            c->radio_playlist = NULL;
+        }
         if (!strcmp(key, "fullscreen")) c->fullscreen = atoi(val);
         if (!strcmp(key, "tile_w")) c->tile_w = atoi(val);
     }
@@ -160,6 +186,8 @@ typedef struct Game {
     long lastplayed;
     int is_retroarch;
     char *ra_core, *ra_content;
+    int is_radio;
+    char *radio_url, *radio_group;
     char *art_path;       /* resolved coverart file or NULL */
     SDL_Texture *tex;     /* cover texture (LRU cached) */
     SDL_Texture *label;   /* name label texture */
@@ -210,6 +238,88 @@ static char *find_art(const Config *c, const char *slug) {
     return NULL;
 }
 
+/* Favorites live in pga.db when the schema has the column. Older
+ * Lutris schemas don't, and RetroArch-history games never do, so
+ * those favorites persist in ~/.config/divan/favorites.txt instead
+ * (one key per line: "lutris:<slug>" / "retroarch:<content path>" /
+ * "radio:<stream url>"). */
+static char **local_favs = NULL;
+static int nlocal_favs = 0, local_favs_cap = 0, local_favs_loaded = 0;
+static int lutris_has_favorite_col = 0;
+
+static char *fav_key(const Game *g) {
+    const char *kind = g->is_radio ? "radio"
+                       : g->is_retroarch ? "retroarch" : "lutris";
+    const char *ident = g->is_radio
+                            ? (g->radio_url ? g->radio_url : "")
+                            : g->is_retroarch
+                            ? (g->ra_content ? g->ra_content : "")
+                            : (g->slug && *g->slug ? g->slug
+                                                   : (g->name ? g->name : ""));
+    size_t n = strlen(kind) + strlen(ident) + 2;
+    char *key = malloc(n);
+    snprintf(key, n, "%s:%s", kind, ident);
+    return key;
+}
+static void load_local_favorites(void) {
+    if (local_favs_loaded) return;
+    local_favs_loaded = 1;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/.config/divan/favorites.txt", home_dir());
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[2048];
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        if (!n || line[0] == '#') continue;
+        if (nlocal_favs == local_favs_cap) {
+            local_favs_cap = local_favs_cap ? local_favs_cap * 2 : 32;
+            local_favs = realloc(local_favs, local_favs_cap * sizeof *local_favs);
+        }
+        local_favs[nlocal_favs++] = xstrdup(line);
+    }
+    fclose(f);
+}
+static int local_fav_contains(const Game *g) {
+    load_local_favorites();
+    char *key = fav_key(g);
+    int found = 0;
+    for (int i = 0; i < nlocal_favs; i++)
+        if (!strcmp(local_favs[i], key)) found = 1;
+    free(key);
+    return found;
+}
+static void local_fav_store(const Game *g) {
+    load_local_favorites();
+    char *key = fav_key(g);
+    int at = -1;
+    for (int i = 0; i < nlocal_favs; i++)
+        if (!strcmp(local_favs[i], key)) at = i;
+    if (g->favorite && at < 0) {
+        if (nlocal_favs == local_favs_cap) {
+            local_favs_cap = local_favs_cap ? local_favs_cap * 2 : 32;
+            local_favs = realloc(local_favs, local_favs_cap * sizeof *local_favs);
+        }
+        local_favs[nlocal_favs++] = key;
+    } else if (!g->favorite && at >= 0) {
+        free(local_favs[at]);
+        local_favs[at] = local_favs[--nlocal_favs];
+        free(key);
+    } else {
+        free(key);
+    }
+    char dir[1024], path[1100], cmd[1100];
+    snprintf(dir, sizeof dir, "%s/.config/divan", home_dir());
+    snprintf(cmd, sizeof cmd, "mkdir -p '%s'", dir);
+    if (system(cmd) != 0) {}
+    snprintf(path, sizeof path, "%s/favorites.txt", dir);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    for (int i = 0; i < nlocal_favs; i++) fprintf(f, "%s\n", local_favs[i]);
+    fclose(f);
+}
+
 static int load_lutris(const Config *c) {
     char *dbpath = path_join(c->lutris_data, "pga.db");
     sqlite3 *db = NULL;
@@ -224,11 +334,11 @@ static int load_lutris(const Config *c) {
     char cols[2048] = "";
     {
         sqlite3_stmt *pragma = NULL;
-        char present[32][64];
+        char present[128][64];
         int npresent = 0;
         if (sqlite3_prepare_v2(db, "PRAGMA table_info(games)", -1, &pragma,
                                NULL) == SQLITE_OK) {
-            while (sqlite3_step(pragma) == SQLITE_ROW && npresent < 32) {
+            while (sqlite3_step(pragma) == SQLITE_ROW && npresent < 128) {
                 const unsigned char *cn = sqlite3_column_text(pragma, 1);
                 if (cn) snprintf(present[npresent++], 64, "%s", cn);
             }
@@ -242,6 +352,8 @@ static int load_lutris(const Config *c) {
             int found = 0;
             for (int j = 0; j < npresent; j++)
                 if (!strcmp(present[j], wanted[i])) found = 1;
+            if (!strcmp(wanted[i], "favorite"))
+                lutris_has_favorite_col = found;
             char piece[96];
             snprintf(piece, sizeof piece, "%s%s", i ? ", " : "",
                      found ? wanted[i] : "NULL");
@@ -286,6 +398,8 @@ static int load_lutris(const Config *c) {
         g->configpath = xstrdup((const char *)sqlite3_column_text(st, 10));
         g->directory = xstrdup((const char *)sqlite3_column_text(st, 11));
         g->categories = xstrdup((const char *)sqlite3_column_text(st, 12));
+        if (!lutris_has_favorite_col && local_fav_contains(g))
+            g->favorite = 1;
         g->art_path = find_art(c, g->slug);
         count++;
     }
@@ -294,13 +408,14 @@ static int load_lutris(const Config *c) {
     return count;
 }
 
-static void lutris_set_favorite(const Config *c, Game *g) {
-    if (g->id < 0) return;
+static void set_favorite(const Config *c, Game *g) {
+    if (g->is_radio || g->id < 0 || !lutris_has_favorite_col) {
+        local_fav_store(g);
+        return;
+    }
     char *dbpath = path_join(c->lutris_data, "pga.db");
     sqlite3 *db = NULL;
     if (sqlite3_open(dbpath, &db) == SQLITE_OK) {
-        /* older schemas have no favorite column; UPDATE then no-ops
-         * via error, which is fine */
         char sql[128];
         snprintf(sql, sizeof sql,
                  "UPDATE games SET favorite=%d WHERE id=%ld",
@@ -309,6 +424,290 @@ static void lutris_set_favorite(const Config *c, Game *g) {
         sqlite3_close(db);
     }
     free(dbpath);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* internet radio: .m3u import + mpv playback                          */
+
+static int bin_found(const char *name);
+static char *g_radio_playlist_path = NULL;
+
+static char *expand_home(const char *path) {
+    if (path && path[0] == '~' && path[1] == '/') {
+        char buf[1200];
+        snprintf(buf, sizeof buf, "%s%s", home_dir(), path + 1);
+        return xstrdup(buf);
+    }
+    return xstrdup(path ? path : "");
+}
+
+/* value of attr="..." in an #EXTINF line, or NULL */
+static char *extinf_attr(const char *line, const char *attr) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "%s=\"", attr);
+    const char *p = strstr(line, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    const char *end = strchr(p, '"');
+    if (!end) return NULL;
+    return xstrndup(p, (size_t)(end - p));
+}
+
+static int load_radio_playlist(const Config *c) {
+    char *path = NULL;
+    if (c->radio_playlist && *c->radio_playlist) {
+        path = expand_home(c->radio_playlist);
+    } else {
+        static const char *cands[] = {
+            ".config/divan/radio.m3u", "gaming-radio.m3u",
+            "Music/gaming-radio.m3u", "radio.m3u", NULL,
+        };
+        for (int i = 0; cands[i] && !path; i++) {
+            char *cand = path_join(home_dir(), cands[i]);
+            if (file_exists(cand)) path = cand;
+            else free(cand);
+        }
+    }
+    if (!path) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "divan: radio playlist not readable: %s\n", path);
+        free(path);
+        return 0;
+    }
+    free(g_radio_playlist_path);
+    g_radio_playlist_path = path;
+    int count = 0;
+    char *pend_name = NULL, *pend_group = NULL, *pend_logo = NULL;
+    char *cur_group = NULL;
+    char line[4096];
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r' ||
+                     line[n - 1] == ' ' || line[n - 1] == '\t'))
+            line[--n] = 0;
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) continue;
+        if (!strncasecmp(p, "#EXTINF", 7)) {
+            free(pend_name);
+            free(pend_group);
+            free(pend_logo);
+            pend_name = pend_group = pend_logo = NULL;
+            pend_group = extinf_attr(p, "group-title");
+            pend_logo = extinf_attr(p, "tvg-logo");
+            /* name follows the first comma outside quotes */
+            int in_q = 0;
+            for (char *q = p; *q; q++) {
+                if (*q == '"') in_q = !in_q;
+                else if (*q == ',' && !in_q) {
+                    pend_name = xstrdup(q + 1);
+                    break;
+                }
+            }
+            continue;
+        }
+        if (!strncasecmp(p, "#EXTGRP:", 8)) {
+            free(cur_group);
+            cur_group = xstrdup(p + 8);
+            continue;
+        }
+        if (*p == '#') continue;
+        /* a stream URL (or local audio file) */
+        Game *g = game_new();
+        g->is_radio = 1;
+        g->radio_url = xstrdup(p);
+        const char *grp = pend_group ? pend_group
+                          : cur_group ? cur_group : "Radio";
+        g->radio_group = xstrdup(grp);
+        for (char *q = g->radio_group; *q; q++)
+            if (*q == ',') *q = '/';
+        g->name = pend_name && *pend_name ? pend_name : xstrdup(p);
+        pend_name = NULL;
+        g->platform = xstrdup(g->radio_group);
+        {
+            char cat[512];
+            snprintf(cat, sizeof cat, "Radio: %s", g->radio_group);
+            g->categories = xstrdup(cat);
+        }
+        g->runner = xstrdup("mpv");
+        if (pend_logo && *pend_logo) {
+            char *logo = expand_home(pend_logo);
+            if (file_exists(logo)) g->art_path = logo;
+            else free(logo);
+        }
+        free(pend_group);
+        free(pend_logo);
+        pend_group = pend_logo = NULL;
+        if (local_fav_contains(g)) g->favorite = 1;
+        count++;
+    }
+    free(pend_name);
+    free(pend_group);
+    free(pend_logo);
+    free(cur_group);
+    fclose(f);
+    return count;
+}
+
+/* mpv playback state */
+static pid_t mpv_pid = -1;
+static char mpv_sock[128] = "";
+static int radio_idx = -1; /* games[] index now playing, -1 = none */
+static int radio_paused = 0;
+static int radio_volume = 80;
+static char radio_title[256] = "";
+static char radio_status[160] = "";
+
+static void radio_stop(void) {
+    if (mpv_pid > 0) {
+        kill(mpv_pid, SIGTERM);
+        for (int i = 0; i < 50; i++) {
+            if (waitpid(mpv_pid, NULL, WNOHANG) == mpv_pid) break;
+            struct timespec ts = {0, 20000000};
+            nanosleep(&ts, NULL);
+        }
+        kill(mpv_pid, SIGKILL);
+        waitpid(mpv_pid, NULL, 0);
+        mpv_pid = -1;
+    }
+    if (mpv_sock[0]) unlink(mpv_sock);
+    radio_idx = -1;
+    radio_paused = 0;
+    radio_title[0] = 0;
+}
+
+/* one JSON command to mpv's IPC socket; returns malloc'd reply or NULL */
+static char *radio_ipc(const char *json) {
+    if (mpv_pid <= 0 || !mpv_sock[0]) return NULL;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return NULL;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", mpv_sock);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(fd);
+        return NULL;
+    }
+    struct timeval tv = {0, 300000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    char msg[512];
+    int mlen = snprintf(msg, sizeof msg, "%s\n", json);
+    if (write(fd, msg, (size_t)mlen) < 0) {
+        close(fd);
+        return NULL;
+    }
+    char *reply = malloc(4096);
+    ssize_t got = read(fd, reply, 4095);
+    close(fd);
+    if (got <= 0) {
+        free(reply);
+        return NULL;
+    }
+    reply[got] = 0;
+    return reply;
+}
+
+static void radio_play(const Config *c, int game_idx) {
+    Game *g = &games[game_idx];
+    radio_stop();
+    if (!bin_found(c->mpv_bin)) {
+        snprintf(radio_status, sizeof radio_status,
+                 "mpv not found (%s) - install mpv or set mpv_bin in setup",
+                 c->mpv_bin);
+        return;
+    }
+    snprintf(mpv_sock, sizeof mpv_sock, "/tmp/divan-mpv-%ld.sock",
+             (long)getpid());
+    unlink(mpv_sock);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+        }
+        char ipc[160], vol[32];
+        snprintf(ipc, sizeof ipc, "--input-ipc-server=%s", mpv_sock);
+        snprintf(vol, sizeof vol, "--volume=%d", radio_volume);
+        execlp(c->mpv_bin, c->mpv_bin, "--no-video", "--really-quiet",
+               "--cache=yes", ipc, vol, g->radio_url, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) {
+        snprintf(radio_status, sizeof radio_status, "could not start mpv");
+        return;
+    }
+    mpv_pid = pid;
+    radio_idx = game_idx;
+    radio_paused = 0;
+    radio_title[0] = 0;
+    snprintf(radio_status, sizeof radio_status, "Connecting...");
+}
+
+static void radio_toggle_pause(void) {
+    if (mpv_pid <= 0) return;
+    char *r = radio_ipc("{\"command\":[\"cycle\",\"pause\"]}");
+    free(r);
+    radio_paused = !radio_paused;
+}
+
+static void radio_set_volume(int delta) {
+    radio_volume += delta;
+    if (radio_volume < 0) radio_volume = 0;
+    if (radio_volume > 100) radio_volume = 100;
+    if (mpv_pid > 0) {
+        char cmd[96];
+        snprintf(cmd, sizeof cmd,
+                 "{\"command\":[\"set_property\",\"volume\",%d]}",
+                 radio_volume);
+        free(radio_ipc(cmd));
+    }
+    snprintf(radio_status, sizeof radio_status, "Volume %d%%", radio_volume);
+}
+
+/* reap mpv if it exited; refresh stream title + pause state ~1x/sec */
+static void radio_poll(void) {
+    if (mpv_pid <= 0) return;
+    if (waitpid(mpv_pid, NULL, WNOHANG) == mpv_pid) {
+        mpv_pid = -1;
+        radio_idx = -1;
+        radio_paused = 0;
+        radio_title[0] = 0;
+        snprintf(radio_status, sizeof radio_status, "Stream ended");
+        return;
+    }
+    static long last = 0;
+    long now = (long)time(NULL);
+    if (now == last) return;
+    last = now;
+    char *r = radio_ipc("{\"command\":[\"get_property\",\"media-title\"]}");
+    if (r) {
+        char *d = strstr(r, "\"data\":\"");
+        if (d) {
+            d += 8;
+            size_t n = 0;
+            while (*d && *d != '"' && n + 1 < sizeof radio_title) {
+                if (*d == '\\' && d[1]) d++;
+                radio_title[n++] = *d++;
+            }
+            radio_title[n] = 0;
+            if (!strcmp(radio_title, games[radio_idx].radio_url))
+                radio_title[0] = 0;
+        }
+        free(r);
+    }
+    r = radio_ipc("{\"command\":[\"get_property\",\"pause\"]}");
+    if (r) {
+        if (strstr(r, "\"data\":true")) radio_paused = 1;
+        else if (strstr(r, "\"data\":false")) radio_paused = 0;
+        free(r);
+    }
+    if (radio_title[0] || !radio_paused)
+        snprintf(radio_status, sizeof radio_status, "%s",
+                 radio_paused ? "Paused" : "Playing");
 }
 
 /* ------------------------------------------------------------------ */
@@ -427,6 +826,7 @@ static int load_retroarch_history(const Config *c) {
         g->ra_core = core;
         g->ra_content = path;
         g->categories = xstrdup("RetroArch History");
+        if (local_fav_contains(g)) g->favorite = 1;
         g->lastplayed = 2000000000L - count; /* history order = recency */
         /* borrow coverart from a same-named lutris game */
         for (int i = 0; i < ngames - 1; i++)
@@ -721,6 +1121,85 @@ static void draw_placeholder(Game *g, SDL_Rect r) {
               r.y + (r.h - font_title.size) / 2, COL_MUTED);
 }
 
+
+/* generated station graphics: hashed gradient, equalizer bars,
+ * initials, group band. Deterministic per station name+group, so a
+ * playlist entry always looks the same without any image files. */
+static void draw_radio_tile(Game *g, SDL_Rect r, int playing, int paused) {
+    unsigned hash = 5381;
+    for (const char *p = g->name; *p; p++) hash = hash * 33 + (unsigned char)*p;
+    for (const char *p = g->radio_group; p && *p; p++)
+        hash = hash * 33 + (unsigned char)*p;
+    int hue = (int)(hash % 360);
+    /* hsl -> rgb, muted couch palette */
+    float h6 = hue / 60.0f, sat = 0.42f, lig = 0.30f;
+    float c = (1 - fabsf(2 * lig - 1)) * sat;
+    float x = c * (1 - fabsf(fmodf(h6, 2.0f) - 1));
+    float m = lig - c / 2, rr = 0, gg = 0, bb = 0;
+    if (h6 < 1) { rr = c; gg = x; }
+    else if (h6 < 2) { rr = x; gg = c; }
+    else if (h6 < 3) { gg = c; bb = x; }
+    else if (h6 < 4) { gg = x; bb = c; }
+    else if (h6 < 5) { rr = x; bb = c; }
+    else { rr = c; bb = x; }
+    SDL_Color top = {(Uint8)((rr + m) * 255), (Uint8)((gg + m) * 255),
+                     (Uint8)((bb + m) * 255), 255};
+    SDL_Color bot = {(Uint8)(top.r * 0.35f), (Uint8)(top.g * 0.35f),
+                     (Uint8)(top.b * 0.45f + 12), 255};
+    for (int y = 0; y < r.h; y++) {
+        float t = r.h > 1 ? (float)y / (r.h - 1) : 0;
+        SDL_Color col = {(Uint8)(top.r + (bot.r - top.r) * t),
+                         (Uint8)(top.g + (bot.g - top.g) * t),
+                         (Uint8)(top.b + (bot.b - top.b) * t), 255};
+        fill_rect(r.x, r.y + y, r.w, 1, col);
+    }
+    /* equalizer bars across the lower third */
+    int bars = 9, bw = r.w / (bars * 2);
+    if (bw < 3) bw = 3;
+    int base = r.y + r.h - r.h / 6;
+    unsigned bh = hash;
+    for (int i = 0; i < bars; i++) {
+        bh = bh * 1103515245 + 12345;
+        int bhgt = (int)((bh >> 16) % (unsigned)(r.h / 3 + 1)) + r.h / 12;
+        SDL_Color bar = {255, 255, 255, 255};
+        bar.r = (Uint8)(top.r + (255 - top.r) * 0.45f);
+        bar.g = (Uint8)(top.g + (255 - top.g) * 0.45f);
+        bar.b = (Uint8)(top.b + (255 - top.b) * 0.45f);
+        fill_rect(r.x + bw / 2 + i * bw * 2, base - bhgt, bw, bhgt, bar);
+    }
+    /* initials of the first two words */
+    char initials[3] = {0, 0, 0};
+    int ni = 0;
+    for (const char *p = g->name; *p && ni < 2; p++) {
+        if (isalnum((unsigned char)*p) &&
+            (p == g->name || p[-1] == ' ' || p[-1] == '-'))
+            initials[ni++] = (char)toupper((unsigned char)*p);
+    }
+    if (!ni) initials[0] = '?';
+    int w = text_width(&font_title, initials);
+    draw_text(&font_title, initials, r.x + (r.w - w) / 2,
+              r.y + r.h / 5, COL_TEXT);
+    /* group band at the bottom */
+    fill_rect(r.x, r.y + r.h - 26, r.w, 26, COL_PANEL);
+    SDL_Rect clip = {r.x + 8, r.y + r.h - 26, r.w - 16, 26};
+    SDL_RenderSetClipRect(ren, &clip);
+    draw_text(&font_hint, g->radio_group, r.x + 8, r.y + r.h - 23,
+              COL_MUTED);
+    SDL_RenderSetClipRect(ren, NULL);
+    if (playing) {
+        /* play triangle / pause bars, top-left, peach */
+        if (paused) {
+            fill_rect(r.x + 10, r.y + 10, 6, 20, COL_ACCENT);
+            fill_rect(r.x + 20, r.y + 10, 6, 20, COL_ACCENT);
+        } else {
+            for (int i = 0; i < 10; i++)
+                fill_rect(r.x + 10 + i, r.y + 10 + i, 2, 20 - 2 * i,
+                          COL_ACCENT);
+        }
+        stroke_rect(r.x, r.y, r.w, r.h, COL_ACCENT, 2);
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* UI state                                                            */
 
@@ -738,10 +1217,13 @@ typedef struct {
 } UI;
 
 static int game_in_category(Game *g, const char *cat) {
-    if (!strcmp(cat, "All Games")) return !g->is_retroarch;
-    if (!strcmp(cat, "Recent")) return !g->is_retroarch && g->lastplayed > 0;
+    if (!strcmp(cat, "All Games")) return !g->is_retroarch && !g->is_radio;
+    if (!strcmp(cat, "Recent"))
+        return !g->is_retroarch && !g->is_radio && g->lastplayed > 0;
     if (!strcmp(cat, "Favorites")) return g->favorite;
     if (!strcmp(cat, "RetroArch")) return g->is_retroarch;
+    if (!strcmp(cat, "Radio")) return g->is_radio;
+    if (g->is_radio && strncmp(cat, "Radio: ", 7) != 0) return 0;
     if (g->categories) {
         /* comma list membership */
         size_t cl = strlen(cat);
@@ -754,7 +1236,7 @@ static int game_in_category(Game *g, const char *cat) {
             p = comma + 1;
         }
     }
-    if (g->platform && !strcmp(g->platform, cat)) return 1;
+    if (!g->is_radio && g->platform && !strcmp(g->platform, cat)) return 1;
     return 0;
 }
 
@@ -772,7 +1254,7 @@ static void rebuild_view(UI *ui) {
     const char *cat = rail[ui->cat];
     for (int i = 0; i < ngames; i++) {
         Game *g = &games[i];
-        if (!g->installed && !g->is_retroarch) continue;
+        if (!g->installed && !g->is_retroarch && !g->is_radio) continue;
         if (!game_in_category(g, cat)) continue;
         if (ui->search[0] && !ci_contains(g->name, ui->search)) continue;
         if (ui->nview == ui->view_cap) {
@@ -783,7 +1265,7 @@ static void rebuild_view(UI *ui) {
     }
     if (!strcmp(cat, "Recent") || !strcmp(cat, "RetroArch"))
         qsort(ui->view, ui->nview, sizeof(int), cmp_recent);
-    else
+    else if (strcmp(cat, "Radio") && strncmp(cat, "Radio: ", 7))
         qsort(ui->view, ui->nview, sizeof(int), cmp_name);
     if (ui->focus >= ui->nview) ui->focus = ui->nview ? ui->nview - 1 : 0;
     if (ui->focus < 0) ui->focus = 0;
@@ -794,9 +1276,25 @@ static void build_rail(void) {
     rail_add("Favorites");
     rail_add("RetroArch");
     rail_add("All Games");
+    {
+        int have_radio = 0;
+        for (int i = 0; i < ngames; i++)
+            if (games[i].is_radio) have_radio = 1;
+        if (have_radio) {
+            rail_add("Radio");
+            for (int i = 0; i < ngames; i++) {
+                if (!games[i].is_radio) continue;
+                char cat[512];
+                snprintf(cat, sizeof cat, "Radio: %s",
+                         games[i].radio_group);
+                rail_add(cat);
+            }
+        }
+    }
     /* lutris categories, then platforms with >= 3 games */
     for (int i = 0; i < ngames; i++) {
-        if (!games[i].categories || games[i].is_retroarch) continue;
+        if (!games[i].categories || games[i].is_retroarch ||
+            games[i].is_radio) continue;
         char *copy = xstrdup(games[i].categories);
         for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ","))
             if (strcmp(tok, "RetroArch History")) rail_add(tok);
@@ -804,7 +1302,8 @@ static void build_rail(void) {
     }
     for (int i = 0; i < ngames; i++) {
         const char *p = games[i].platform;
-        if (!p || !*p || games[i].is_retroarch) continue;
+        if (!p || !*p || games[i].is_retroarch || games[i].is_radio)
+            continue;
         int n = 0;
         for (int j = 0; j < ngames; j++)
             if (games[j].platform && !strcmp(games[j].platform, p)) n++;
@@ -905,6 +1404,9 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
                 src.y = (th - src.h) / 2;
             }
             SDL_RenderCopy(ren, tex, &src, &r);
+        } else if (g->is_radio) {
+            int gi = ui->view[i];
+            draw_radio_tile(g, r, gi == radio_idx, radio_paused);
         } else {
             draw_placeholder(g, r);
         }
@@ -928,7 +1430,7 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
         int meta_y = H - footer_h - (int)(104 * scale);
         draw_text(&font_title, g->name, margin, meta_y, COL_TEXT);
         char meta[512] = "";
-        if (g->platform && *g->platform) {
+        if (g->platform && *g->platform && !g->is_radio) {
             strncat(meta, g->platform, sizeof meta - strlen(meta) - 1);
         }
         if (g->year > 0) {
@@ -936,10 +1438,16 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
             snprintf(tmp, sizeof tmp, "%s%d", meta[0] ? "  ·  " : "", g->year);
             strncat(meta, tmp, sizeof meta - strlen(meta) - 1);
         }
-        if (g->runner && *g->runner && !g->is_retroarch) {
+        if (g->runner && *g->runner && !g->is_retroarch && !g->is_radio) {
             char tmp[128];
             snprintf(tmp, sizeof tmp, "%s%s runner", meta[0] ? "  ·  " : "",
                      g->runner);
+            strncat(meta, tmp, sizeof meta - strlen(meta) - 1);
+        }
+        if (g->is_radio) {
+            char tmp[600];
+            snprintf(tmp, sizeof tmp, "Radio: %s  |  %s",
+                     g->radio_group, g->radio_url);
             strncat(meta, tmp, sizeof meta - strlen(meta) - 1);
         }
         if (g->playtime_h >= 0.05) {
@@ -951,11 +1459,42 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
                   COL_MUTED);
     }
 
+    /* now playing bar */
+    if (radio_idx >= 0 && radio_idx < ngames) {
+        int bar_h = (int)(44 * scale);
+        int bar_y = H - footer_h - bar_h;
+        fill_rect(0, bar_y, W, bar_h, COL_PANEL);
+        fill_rect(0, bar_y, W, 2, COL_ACCENT);
+        char buf[768];
+        snprintf(buf, sizeof buf, "%s  %s%s%s   Vol %d%%",
+                 radio_paused ? "Paused:" : "Playing:",
+                 games[radio_idx].name,
+                 radio_title[0] ? "  -  " : "",
+                 radio_title[0] ? radio_title : "", radio_volume);
+        SDL_Rect clip = {margin, bar_y, W - 2 * margin, bar_h};
+        SDL_RenderSetClipRect(ren, &clip);
+        draw_text(&font_tab, buf, margin, bar_y + (int)(8 * scale),
+                  COL_TEXT);
+        SDL_RenderSetClipRect(ren, NULL);
+    } else if (radio_status[0]) {
+        draw_text(&font_hint, radio_status, margin,
+                  H - footer_h - (int)(36 * scale), COL_MUTED);
+    }
+
     /* footer hints */
-    draw_text(&font_hint,
-              "A Play    B Back    LB/RB Category    X Favorite    "
-              "Y Search    Start Quit",
-              margin, H - footer_h + (int)(16 * scale), COL_MUTED);
+    {
+        const char *cat = nrail ? rail[ui->cat] : "";
+        int radio_view = !strcmp(cat, "Radio") ||
+                         !strncmp(cat, "Radio: ", 7);
+        draw_text(&font_hint,
+                  radio_view || radio_idx >= 0
+                      ? "A Play/Pause    B Stop/Back    LT/RT Volume    "
+                        "LB/RB Category    X Favorite    Y Search    "
+                        "Start Quit"
+                      : "A Play    B Back    LB/RB Category    "
+                        "X Favorite    Y Search    Start Quit",
+                  margin, H - footer_h + (int)(16 * scale), COL_MUTED);
+    }
 
     /* on-screen keyboard */
     if (ui->searching) {
@@ -1046,10 +1585,14 @@ static void config_save(const Config *c) {
             "retroarch_dir=%s\n"
             "retroarch_bin=%s\n"
             "lutris_bin=%s\n"
+            "radio_playlist=%s\n"
+            "mpv_bin=%s\n"
             "fullscreen=%d\n"
             "tile_w=%d\n",
             c->lutris_data, c->lutris_config, c->retroarch_dir,
-            c->retroarch_bin, c->lutris_bin, c->fullscreen, c->tile_w);
+            c->retroarch_bin, c->lutris_bin,
+            c->radio_playlist ? c->radio_playlist : "", c->mpv_bin,
+            c->fullscreen, c->tile_w);
     fclose(f);
 }
 
@@ -1106,7 +1649,8 @@ typedef struct {
     const char *label;
     const char *hint;
     char **value;
-    int kind; /* 0 lutris data, 1 lutris config, 2 retroarch dir, 3 binary */
+    int kind; /* 0 lutris data, 1 lutris config, 2 retroarch dir,
+                 3 binary, 4 optional file */
 } SetupField;
 
 static int field_status(const SetupField *f) {
@@ -1116,6 +1660,13 @@ static int field_status(const SetupField *f) {
     case 0: probe = path_join(*f->value, "pga.db"); break;
     case 1: probe = path_join(*f->value, "games"); break;
     case 2: probe = path_join(*f->value, "playlists"); break;
+    case 4: {
+        if (!*f->value || !**f->value) return 1; /* auto-discover */
+        char *full = expand_home(*f->value);
+        int ok = file_exists(full);
+        free(full);
+        return ok;
+    }
     default: return bin_found(*f->value);
     }
     int ok = stat(probe, &st) == 0;
@@ -1147,8 +1698,12 @@ static int run_onboarding(Config *cfg, SDL_Window *win,
          &cfg->retroarch_bin, 3},
         {"Lutris binary", "used for wine and other non-linux runners",
          &cfg->lutris_bin, 3},
+        {"Radio playlist (.m3u)",
+         "internet radio stations; empty = auto-discover",
+         &cfg->radio_playlist, 4},
+        {"mpv binary", "radio playback backend", &cfg->mpv_bin, 3},
     };
-    const int nfields = 5;
+    const int nfields = 7;
     int focus = 0, editing = 0, osk_x = 0, osk_y = 0, upper = 0;
     char buf[1024] = "";
     int frames = 0;
@@ -1221,7 +1776,9 @@ static int run_onboarding(Config *cfg, SDL_Window *win,
                 } else {
                     focus = (focus + dy + nfields) % nfields;
                     if (act_a) {
-                        snprintf(buf, sizeof buf, "%s", *fields[focus].value);
+                        snprintf(buf, sizeof buf, "%s",
+                                 *fields[focus].value
+                                     ? *fields[focus].value : "");
                         editing = 1;
                         osk_x = osk_y = 0;
                     } else if (act_y || act_start) {
@@ -1247,7 +1804,7 @@ static int run_onboarding(Config *cfg, SDL_Window *win,
                   "Detected paths are pre-filled.",
                   margin, y, COL_MUTED);
         y += (int)(72 * scale);
-        int row_h = (int)(104 * scale);
+        int row_h = (int)(88 * scale);
         for (int i = 0; i < nfields; i++) {
             int ry = y + i * row_h;
             if (i == focus)
@@ -1256,8 +1813,10 @@ static int run_onboarding(Config *cfg, SDL_Window *win,
             draw_text(&font_tab, fields[i].label, margin, ry, COL_TEXT);
             draw_text(&font_hint, fields[i].hint, margin,
                       ry + (int)(36 * scale), COL_MUTED);
-            const char *val = (editing && i == focus) ? buf
-                                                      : *fields[i].value;
+            const char *val = (editing && i == focus)
+                                  ? buf
+                                  : (*fields[i].value ? *fields[i].value
+                                                      : "");
             char shown[1100];
             snprintf(shown, sizeof shown, "%s%s", val,
                      (editing && i == focus) ? "_" : "");
@@ -1341,7 +1900,8 @@ int main(int argc, char **argv) {
     Config cfg;
     config_defaults(&cfg);
     config_load(&cfg);
-    int smoke = 0, dump = 0, setup = 0;
+    int smoke = 0, dump = 0, setup = 0, selftest_radio = 0;
+    const char *start_category = NULL;
     const char *screenshot = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--windowed")) cfg.fullscreen = 0;
@@ -1362,25 +1922,69 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--retroarch-dir") && i + 1 < argc) {
             free(cfg.retroarch_dir);
             cfg.retroarch_dir = xstrdup(argv[++i]);
+        } else if (!strcmp(argv[i], "--radio") && i + 1 < argc) {
+            free(cfg.radio_playlist);
+            cfg.radio_playlist = xstrdup(argv[++i]);
+        } else if (!strcmp(argv[i], "--selftest-radio")) selftest_radio = 1;
+        else if (!strcmp(argv[i], "--category") && i + 1 < argc) {
+            start_category = argv[++i];
         } else if (!strcmp(argv[i], "--help")) {
-            printf("divan — couch UI for Lutris + RetroArch\n"
+            printf("divan — couch UI for Lutris + RetroArch + radio\n"
                    "  --windowed  --fullscreen  --smoke  --dump  --setup\n"
-                   "  --screenshot FILE.bmp\n"
+                   "  --screenshot FILE.bmp  --category NAME\n"
                    "  --lutris-data DIR  --lutris-config DIR\n"
-                   "  --retroarch-dir DIR\n"
+                   "  --retroarch-dir DIR  --radio PLAYLIST.m3u\n"
                    "Config: ~/.config/divan/config.ini\n");
             return 0;
         }
     }
 
+    if (selftest_radio) {
+        int n = load_radio_playlist(&cfg);
+        printf("radio stations: %d (playlist: %s)\n", n,
+               g_radio_playlist_path ? g_radio_playlist_path : "none");
+        if (!n) return 1;
+        int gi = -1;
+        for (int i = 0; i < ngames; i++)
+            if (games[i].is_radio) { gi = i; break; }
+        printf("playing: %s\n", games[gi].name);
+        radio_play(&cfg, gi);
+        if (mpv_pid <= 0) {
+            printf("FAIL: %s\n", radio_status);
+            return 1;
+        }
+        for (int i = 0; i < 30 && mpv_pid > 0; i++) {
+            struct timespec ts = {0, 200000000};
+            nanosleep(&ts, NULL);
+            radio_poll();
+            if (radio_title[0]) break;
+        }
+        printf("status: %s  title: %s\n", radio_status,
+               radio_title[0] ? radio_title : "(none yet)");
+        radio_toggle_pause();
+        printf("paused: %d\n", radio_paused);
+        radio_set_volume(-10);
+        printf("volume: %d\n", radio_volume);
+        radio_stop();
+        printf("stopped: pid=%ld idx=%d\n", (long)mpv_pid, radio_idx);
+        return mpv_pid == -1 && radio_idx == -1 ? 0 : 1;
+    }
+
     if (dump) {
         load_lutris(&cfg);
         load_retroarch_history(&cfg);
+        load_radio_playlist(&cfg);
         build_rail();
         for (int i = 0; i < ngames; i++)
-            printf("%s\t%s\t%s\t%s\n", games[i].is_retroarch ? "retroarch" : "lutris",
+            printf("%s\t%s\t%s\t%s\t%s\n",
+                   games[i].is_radio ? "radio"
+                   : games[i].is_retroarch ? "retroarch" : "lutris",
                    games[i].name, games[i].platform ? games[i].platform : "",
-                   games[i].art_path ? "art" : "no-art");
+                   games[i].art_path ? "art"
+                   : games[i].is_radio ? "generated" : "no-art",
+                   games[i].favorite ? "fav" : "-");
+        if (g_radio_playlist_path)
+            printf("radio playlist: %s\n", g_radio_playlist_path);
         printf("rail:");
         for (int i = 0; i < nrail; i++) printf(" %s |", rail[i]);
         printf("\n");
@@ -1455,17 +2059,25 @@ int main(int argc, char **argv) {
     {
         int n_lutris = load_lutris(&cfg);
         int n_ra = load_retroarch_history(&cfg);
+        int n_radio = load_radio_playlist(&cfg);
         build_rail();
         fprintf(stderr,
-                "divan: %d lutris games, %d retroarch history entries\n",
-                n_lutris, n_ra);
+                "divan: %d lutris games, %d retroarch history entries, "
+                "%d radio stations\n",
+                n_lutris, n_ra, n_radio);
     }
 
     UI ui;
     memset(&ui, 0, sizeof ui);
     ui.cat = 0;
+    if (start_category)
+        for (int i = 0; i < nrail; i++)
+            if (!strcmp(rail[i], start_category)) ui.cat = i;
     rebuild_view(&ui);
-    if (ui.nview == 0 && nrail > 3) { ui.cat = 3; rebuild_view(&ui); }
+    if (ui.nview == 0 && nrail > 3 && !start_category) {
+        ui.cat = 3;
+        rebuild_view(&ui);
+    }
 
     int W = 1920, H = 1080;
     Uint32 last_stick = 0;
@@ -1510,10 +2122,12 @@ int main(int argc, char **argv) {
                                 if (games[i].tex)
                                     SDL_DestroyTexture(games[i].tex);
                             }
+                            radio_stop();
                             ngames = 0;
                             nrail = 0;
                             load_lutris(&cfg);
                             load_retroarch_history(&cfg);
+                            load_radio_playlist(&cfg);
                             build_rail();
                             ui.cat = 0;
                             ui.focus = 0;
@@ -1529,13 +2143,17 @@ int main(int argc, char **argv) {
                         } else if (ui.nview) {
                             Game *g = &games[ui.view[ui.focus]];
                             g->favorite = !g->favorite;
-                            lutris_set_favorite(&cfg, g);
+                            set_favorite(&cfg, g);
                             if (!strcmp(rail[ui.cat], "Favorites"))
                                 rebuild_view(&ui);
                         }
                     } else if (b == SDL_CONTROLLER_BUTTON_B) {
                         if (ui.searching) ui.searching = 0;
-                        else if (ui.search[0]) {
+                        else if (radio_idx >= 0) {
+                            radio_stop();
+                            snprintf(radio_status, sizeof radio_status,
+                                     "Radio stopped");
+                        } else if (ui.search[0]) {
                             ui.search[0] = 0;
                             rebuild_view(&ui);
                         } else ui.quit = 1;
@@ -1550,7 +2168,14 @@ int main(int argc, char **argv) {
                                 rebuild_view(&ui);
                             }
                         } else if (ui.nview) {
-                            launch_game(&cfg, win, &games[ui.view[ui.focus]]);
+                            int gi = ui.view[ui.focus];
+                            if (games[gi].is_radio) {
+                                if (gi == radio_idx) radio_toggle_pause();
+                                else radio_play(&cfg, gi);
+                            } else {
+                                radio_stop();
+                                launch_game(&cfg, win, &games[gi]);
+                            }
                         }
                     }
                     break;
@@ -1568,10 +2193,12 @@ int main(int argc, char **argv) {
                         for (int i = 0; i < ngames; i++)
                             if (games[i].tex)
                                 SDL_DestroyTexture(games[i].tex);
+                        radio_stop();
                         ngames = 0;
                         nrail = 0;
                         load_lutris(&cfg);
                         load_retroarch_history(&cfg);
+                        load_radio_playlist(&cfg);
                         build_rail();
                         ui.cat = 0;
                         ui.focus = 0;
@@ -1581,15 +2208,34 @@ int main(int argc, char **argv) {
                     else if (k == SDLK_q && !ui.searching) ui.quit = 1;
                     else if (k == SDLK_ESCAPE) {
                         if (ui.searching) ui.searching = 0;
-                        else if (ui.search[0]) { ui.search[0] = 0; rebuild_view(&ui); }
+                        else if (radio_idx >= 0) {
+                            radio_stop();
+                            snprintf(radio_status, sizeof radio_status,
+                                     "Radio stopped");
+                        } else if (ui.search[0]) { ui.search[0] = 0; rebuild_view(&ui); }
                         else ui.quit = 1;
                     } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
-                        if (!ui.searching && ui.nview)
-                            launch_game(&cfg, win, &games[ui.view[ui.focus]]);
+                        if (!ui.searching && ui.nview) {
+                            int gi = ui.view[ui.focus];
+                            if (games[gi].is_radio) {
+                                if (gi == radio_idx) radio_toggle_pause();
+                                else radio_play(&cfg, gi);
+                            } else {
+                                radio_stop();
+                                launch_game(&cfg, win, &games[gi]);
+                            }
+                        }
+                    } else if (k == SDLK_SPACE && !ui.searching) {
+                        radio_toggle_pause();
+                    } else if ((k == SDLK_PLUS || k == SDLK_EQUALS) &&
+                               !ui.searching) {
+                        radio_set_volume(5);
+                    } else if (k == SDLK_MINUS && !ui.searching) {
+                        radio_set_volume(-5);
                     } else if (k == SDLK_f && !ui.searching && ui.nview) {
                         Game *g = &games[ui.view[ui.focus]];
                         g->favorite = !g->favorite;
-                        lutris_set_favorite(&cfg, g);
+                        set_favorite(&cfg, g);
                     } else if (k == SDLK_SLASH || k == SDLK_s) {
                         if (!ui.searching) ui.searching = 1;
                     } else if (ui.searching && k == SDLK_BACKSPACE) {
@@ -1609,6 +2255,20 @@ int main(int argc, char **argv) {
                 }
                 }
             } while (SDL_PollEvent(&ev));
+        }
+        radio_poll();
+        /* LT/RT volume with repeat delay */
+        if (pad) {
+            static Uint32 last_trig = 0;
+            Uint32 now = SDL_GetTicks();
+            Sint16 lt = SDL_GameControllerGetAxis(
+                pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+            Sint16 rt = SDL_GameControllerGetAxis(
+                pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+            if (now - last_trig > 160 && (lt > 12000 || rt > 12000)) {
+                radio_set_volume(rt > lt ? 5 : -5);
+                last_trig = now;
+            }
         }
         /* left stick with repeat delay */
         if (pad) {
@@ -1639,6 +2299,7 @@ int main(int argc, char **argv) {
         if (smoke && frames >= smoke) break;
     }
 
+    radio_stop();
     if (pad) SDL_GameControllerClose(pad);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
