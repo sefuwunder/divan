@@ -2173,7 +2173,7 @@ int main(int argc, char **argv) {
                                 if (gi == radio_idx) radio_toggle_pause();
                                 else radio_play(&cfg, gi);
                             } else {
-                                radio_stop();
+                                /* radio keeps playing into the game */
                                 launch_game(&cfg, win, &games[gi]);
                             }
                         }
@@ -2221,7 +2221,7 @@ int main(int argc, char **argv) {
                                 if (gi == radio_idx) radio_toggle_pause();
                                 else radio_play(&cfg, gi);
                             } else {
-                                radio_stop();
+                                /* radio keeps playing into the game */
                                 launch_game(&cfg, win, &games[gi]);
                             }
                         }

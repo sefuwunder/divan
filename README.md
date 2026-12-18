@@ -46,8 +46,9 @@ URLs are not fetched; divan has no HTTP client).
 Playback is **mpv** (`mpv_bin=` in config), controlled over its IPC
 socket: A plays/pauses the focused station, B stops playback before
 going back, LT/RT volume, Space pause/resume, +/- volume. A
-now-playing bar shows station, stream title, and volume; launching a
-game stops the radio. Station favorites persist in
+now-playing bar shows station, stream title, and volume. Radio
+keeps playing when a game launches — stop it with B before you go in
+if you want game audio only. Station favorites persist in
 `~/.config/divan/favorites.txt`. `./divan --selftest-radio` exercises
 mpv spawn/IPC/stop headlessly.
 
