@@ -988,6 +988,306 @@ static void ui_category(UI *ui, int dir) {
     rebuild_view(ui);
 }
 
+
+/* ------------------------------------------------------------------ */
+/* onboarding / setup screen                                           */
+
+static const char *g_screenshot = NULL;
+
+static int config_file_exists(void) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/.config/divan/config.ini", home_dir());
+    return file_exists(path);
+}
+
+static void config_save(const Config *c) {
+    char dir[1024], path[1024];
+    snprintf(dir, sizeof dir, "%s/.config/divan", home_dir());
+    char cmd[1100];
+    snprintf(cmd, sizeof cmd, "mkdir -p '%s'", dir);
+    if (system(cmd) != 0) {}
+    snprintf(path, sizeof path, "%s/config.ini", dir);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f,
+            "# divan config\n"
+            "lutris_data=%s\n"
+            "lutris_config=%s\n"
+            "retroarch_dir=%s\n"
+            "retroarch_bin=%s\n"
+            "lutris_bin=%s\n"
+            "fullscreen=%d\n"
+            "tile_w=%d\n",
+            c->lutris_data, c->lutris_config, c->retroarch_dir,
+            c->retroarch_bin, c->lutris_bin, c->fullscreen, c->tile_w);
+    fclose(f);
+}
+
+/* fill in flatpak/snap locations when the defaults don't exist */
+static void detect_paths(Config *c) {
+    struct { char **dst; const char *probe; const char *alts[3]; } checks[] = {
+        {&c->lutris_data, "pga.db",
+         {".var/app/net.lutris.Lutris/data/lutris",
+          "snap/lutris/current/.local/share/lutris", NULL}},
+        {&c->lutris_config, "games",
+         {".var/app/net.lutris.Lutris/config/lutris",
+          "snap/lutris/current/.config/lutris", NULL}},
+        {&c->retroarch_dir, "playlists",
+         {".var/app/org.libretro.RetroArch/config/retroarch",
+          "snap/retroarch/current/.config/retroarch", NULL}},
+    };
+    for (size_t i = 0; i < 3; i++) {
+        char *probe = path_join(*checks[i].dst, checks[i].probe);
+        struct stat st;
+        int ok = stat(probe, &st) == 0;
+        free(probe);
+        if (ok) continue;
+        for (int a = 0; checks[i].alts[a]; a++) {
+            char *cand = path_join(home_dir(), checks[i].alts[a]);
+            char *p2 = path_join(cand, checks[i].probe);
+            if (stat(p2, &st) == 0) {
+                free(*checks[i].dst);
+                *checks[i].dst = cand;
+                free(p2);
+                break;
+            }
+            free(cand);
+            free(p2);
+        }
+    }
+}
+
+static int bin_found(const char *name) {
+    if (strchr(name, '/')) return access(name, X_OK) == 0;
+    const char *path = getenv("PATH");
+    if (!path) return 0;
+    char *copy = xstrdup(path);
+    int found = 0;
+    for (char *tok = strtok(copy, ":"); tok && !found; tok = strtok(NULL, ":")) {
+        char *cand = path_join(tok, name);
+        found = access(cand, X_OK) == 0;
+        free(cand);
+    }
+    free(copy);
+    return found;
+}
+
+typedef struct {
+    const char *label;
+    const char *hint;
+    char **value;
+    int kind; /* 0 lutris data, 1 lutris config, 2 retroarch dir, 3 binary */
+} SetupField;
+
+static int field_status(const SetupField *f) {
+    struct stat st;
+    char *probe = NULL;
+    switch (f->kind) {
+    case 0: probe = path_join(*f->value, "pga.db"); break;
+    case 1: probe = path_join(*f->value, "games"); break;
+    case 2: probe = path_join(*f->value, "playlists"); break;
+    default: return bin_found(*f->value);
+    }
+    int ok = stat(probe, &st) == 0;
+    free(probe);
+    return ok;
+}
+
+static const char *PATH_OSK_ROWS[] = {
+    "1234567890-._",
+    "qwertyuiop/~",
+    "asdfghjkl",
+    "zxcvbnm ",
+};
+#define PATH_OSK_COLS 13
+#define PATH_OSK_ROWS_N 4
+
+/* returns 1 if saved, 0 if skipped */
+static int run_onboarding(Config *cfg, SDL_Window *win,
+                          SDL_GameController **pad) {
+    detect_paths(cfg);
+    SetupField fields[] = {
+        {"Lutris data directory", "contains pga.db and coverart/",
+         &cfg->lutris_data, 0},
+        {"Lutris config directory", "contains games/*.yml",
+         &cfg->lutris_config, 1},
+        {"RetroArch directory", "contains playlists/content_history.lpl",
+         &cfg->retroarch_dir, 2},
+        {"RetroArch binary", "used to launch history entries",
+         &cfg->retroarch_bin, 3},
+        {"Lutris binary", "used for wine and other non-linux runners",
+         &cfg->lutris_bin, 3},
+    };
+    const int nfields = 5;
+    int focus = 0, editing = 0, osk_x = 0, osk_y = 0, upper = 0;
+    char buf[1024] = "";
+    int frames = 0;
+    SDL_StartTextInput();
+    for (;;) {
+        int W, H;
+        SDL_GetWindowSize(win, &W, &H);
+        float scale = H / 1080.0f;
+        if (scale < 0.5f) scale = 0.5f;
+        int margin = (int)(96 * scale);
+
+        SDL_Event ev;
+        int got = SDL_WaitEventTimeout(&ev, 250);
+        if (got) {
+            do {
+                if (ev.type == SDL_QUIT) { SDL_StopTextInput(); return 0; }
+                if (ev.type == SDL_CONTROLLERDEVICEADDED && !*pad)
+                    *pad = SDL_GameControllerOpen(ev.cdevice.which);
+                int dx = 0, dy = 0, act_a = 0, act_b = 0, act_x = 0,
+                    act_y = 0, act_start = 0;
+                if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
+                    Uint8 b = ev.cbutton.button;
+                    if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT) dx = -1;
+                    else if (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) dx = 1;
+                    else if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) dy = -1;
+                    else if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) dy = 1;
+                    else if (b == SDL_CONTROLLER_BUTTON_A) act_a = 1;
+                    else if (b == SDL_CONTROLLER_BUTTON_B) act_b = 1;
+                    else if (b == SDL_CONTROLLER_BUTTON_X) act_x = 1;
+                    else if (b == SDL_CONTROLLER_BUTTON_Y) act_y = 1;
+                    else if (b == SDL_CONTROLLER_BUTTON_START) act_start = 1;
+                } else if (ev.type == SDL_KEYDOWN) {
+                    SDL_Keycode k = ev.key.keysym.sym;
+                    if (k == SDLK_LEFT) dx = -1;
+                    else if (k == SDLK_RIGHT) dx = 1;
+                    else if (k == SDLK_UP) dy = -1;
+                    else if (k == SDLK_DOWN) dy = 1;
+                    else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) act_a = 1;
+                    else if (k == SDLK_ESCAPE) act_b = 1;
+                    else if (k == SDLK_BACKSPACE) act_x = 1;
+                    else if (k == SDLK_TAB && !editing) dy = 1;
+                } else if (ev.type == SDL_TEXTINPUT && editing) {
+                    size_t n = strlen(buf);
+                    if (n + strlen(ev.text.text) < sizeof buf)
+                        strcat(buf, ev.text.text);
+                }
+                if (editing) {
+                    osk_x = (osk_x + dx + PATH_OSK_COLS) % PATH_OSK_COLS;
+                    osk_y = (osk_y + dy + PATH_OSK_ROWS_N) % PATH_OSK_ROWS_N;
+                    if (act_a) {
+                        char ch = PATH_OSK_ROWS[osk_y][osk_x];
+                        if (ch) {
+                            if (upper) ch = (char)toupper((unsigned char)ch);
+                            size_t n = strlen(buf);
+                            if (n + 1 < sizeof buf) {
+                                buf[n] = ch;
+                                buf[n + 1] = 0;
+                            }
+                        }
+                    } else if (act_x) {
+                        size_t n = strlen(buf);
+                        if (n) buf[n - 1] = 0;
+                    } else if (act_y) {
+                        upper = !upper;
+                    } else if (act_b || act_start) {
+                        free(*fields[focus].value);
+                        *fields[focus].value = xstrdup(buf);
+                        editing = 0;
+                    }
+                } else {
+                    focus = (focus + dy + nfields) % nfields;
+                    if (act_a) {
+                        snprintf(buf, sizeof buf, "%s", *fields[focus].value);
+                        editing = 1;
+                        osk_x = osk_y = 0;
+                    } else if (act_y || act_start) {
+                        config_save(cfg);
+                        SDL_StopTextInput();
+                        return 1;
+                    } else if (act_b) {
+                        SDL_StopTextInput();
+                        return 0;
+                    }
+                }
+            } while (SDL_PollEvent(&ev));
+        }
+
+        /* draw */
+        SDL_SetRenderDrawColor(ren, COL_BG.r, COL_BG.g, COL_BG.b, 255);
+        SDL_RenderClear(ren);
+        int y = (int)(72 * scale);
+        draw_text(&font_title, "Welcome to divan", margin, y, COL_TEXT);
+        y += (int)(64 * scale);
+        draw_text(&font_meta,
+                  "Point divan at your Lutris and RetroArch directories. "
+                  "Detected paths are pre-filled.",
+                  margin, y, COL_MUTED);
+        y += (int)(72 * scale);
+        int row_h = (int)(104 * scale);
+        for (int i = 0; i < nfields; i++) {
+            int ry = y + i * row_h;
+            if (i == focus)
+                stroke_rect(margin - 16, ry - 10, W - 2 * margin + 32,
+                            row_h - 12, COL_ACCENT, 2);
+            draw_text(&font_tab, fields[i].label, margin, ry, COL_TEXT);
+            draw_text(&font_hint, fields[i].hint, margin,
+                      ry + (int)(36 * scale), COL_MUTED);
+            const char *val = (editing && i == focus) ? buf
+                                                      : *fields[i].value;
+            char shown[1100];
+            snprintf(shown, sizeof shown, "%s%s", val,
+                     (editing && i == focus) ? "_" : "");
+            /* keep the tail visible for long paths */
+            int max_w = W - 2 * margin - (int)(220 * scale);
+            const char *tail = shown;
+            while (*tail && text_width(&font_meta, tail) > max_w) tail++;
+            draw_text(&font_meta, tail, margin + (int)(520 * scale), ry,
+                      i == focus ? COL_TEXT : COL_MUTED);
+            int ok = field_status(&fields[i]);
+            const char *status = ok ? "found" : "not found";
+            int sw = text_width(&font_meta, status);
+            draw_text(&font_meta, status, W - margin - sw, ry,
+                      ok ? COL_ACCENT : COL_MUTED);
+        }
+        int foot_y = H - (int)(64 * scale);
+        if (editing) {
+            int kw = (int)(64 * scale), kh = (int)(56 * scale);
+            int panel_w = PATH_OSK_COLS * kw + 40;
+            int panel_h = PATH_OSK_ROWS_N * kh + 40;
+            int px = (W - panel_w) / 2, py = foot_y - panel_h - 16;
+            fill_rect(px, py, panel_w, panel_h, COL_PANEL);
+            for (int r = 0; r < PATH_OSK_ROWS_N; r++)
+                for (int col = 0; col < PATH_OSK_COLS; col++) {
+                    char ch = PATH_OSK_ROWS[r][col];
+                    if (!ch) continue;
+                    int kx = px + 20 + col * kw, ky = py + 20 + r * kh;
+                    if (col == osk_x && r == osk_y)
+                        stroke_rect(kx, ky, kw - 8, kh - 8, COL_ACCENT, 3);
+                    char s[2] = {upper ? (char)toupper((unsigned char)ch)
+                                       : ch, 0};
+                    draw_text(&font_tab, s, kx + kw / 2 - 10, ky + 10,
+                              COL_TEXT);
+                }
+            draw_text(&font_hint,
+                      "A Type    X Backspace    Y Case    B Done",
+                      margin, foot_y, COL_MUTED);
+        } else {
+            draw_text(&font_hint,
+                      "D-pad Select    A Edit    Y Save & continue    "
+                      "B Skip for now",
+                      margin, foot_y, COL_MUTED);
+        }
+        SDL_RenderPresent(ren);
+        frames++;
+        if (g_screenshot && frames >= 2) {
+            SDL_Surface *shot = SDL_CreateRGBSurfaceWithFormat(
+                0, W, H, 32, SDL_PIXELFORMAT_RGBA32);
+            if (shot) {
+                if (SDL_RenderReadPixels(ren, NULL, SDL_PIXELFORMAT_RGBA32,
+                                         shot->pixels, shot->pitch) == 0)
+                    SDL_SaveBMP(shot, g_screenshot);
+                SDL_FreeSurface(shot);
+            }
+            SDL_StopTextInput();
+            return 0;
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 
@@ -1011,15 +1311,18 @@ int main(int argc, char **argv) {
     Config cfg;
     config_defaults(&cfg);
     config_load(&cfg);
-    int smoke = 0, dump = 0;
+    int smoke = 0, dump = 0, setup = 0;
     const char *screenshot = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--windowed")) cfg.fullscreen = 0;
         else if (!strcmp(argv[i], "--fullscreen")) cfg.fullscreen = 1;
         else if (!strcmp(argv[i], "--smoke")) smoke = 3;
         else if (!strcmp(argv[i], "--dump")) dump = 1;
-        else if (!strcmp(argv[i], "--screenshot") && i + 1 < argc)
+        else if (!strcmp(argv[i], "--setup")) setup = 1;
+        else if (!strcmp(argv[i], "--screenshot") && i + 1 < argc) {
             screenshot = argv[++i];
+            g_screenshot = screenshot;
+        }
         else if (!strcmp(argv[i], "--lutris-data") && i + 1 < argc) {
             free(cfg.lutris_data);
             cfg.lutris_data = xstrdup(argv[++i]);
@@ -1031,7 +1334,7 @@ int main(int argc, char **argv) {
             cfg.retroarch_dir = xstrdup(argv[++i]);
         } else if (!strcmp(argv[i], "--help")) {
             printf("divan — couch UI for Lutris + RetroArch\n"
-                   "  --windowed  --fullscreen  --smoke  --dump\n"
+                   "  --windowed  --fullscreen  --smoke  --dump  --setup\n"
                    "  --screenshot FILE.bmp\n"
                    "  --lutris-data DIR  --lutris-config DIR\n"
                    "  --retroarch-dir DIR\n"
@@ -1040,12 +1343,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    int n_lutris = load_lutris(&cfg);
-    int n_ra = load_retroarch_history(&cfg);
-    build_rail();
-    fprintf(stderr, "divan: %d lutris games, %d retroarch history entries\n",
-            n_lutris, n_ra);
     if (dump) {
+        load_lutris(&cfg);
+        load_retroarch_history(&cfg);
+        build_rail();
         for (int i = 0; i < ngames; i++)
             printf("%s\t%s\t%s\t%s\n", games[i].is_retroarch ? "retroarch" : "lutris",
                    games[i].name, games[i].platform ? games[i].platform : "",
@@ -1113,6 +1414,23 @@ int main(int argc, char **argv) {
             if (pad) break;
         }
 
+    {
+        char *probe = path_join(cfg.lutris_data, "pga.db");
+        int have_db = file_exists(probe);
+        free(probe);
+        if (setup || (!smoke && (!config_file_exists() || !have_db)))
+            run_onboarding(&cfg, win, &pad);
+        if (g_screenshot && setup) return 0;
+    }
+    {
+        int n_lutris = load_lutris(&cfg);
+        int n_ra = load_retroarch_history(&cfg);
+        build_rail();
+        fprintf(stderr,
+                "divan: %d lutris games, %d retroarch history entries\n",
+                n_lutris, n_ra);
+    }
+
     UI ui;
     memset(&ui, 0, sizeof ui);
     ui.cat = 0;
@@ -1156,6 +1474,22 @@ int main(int argc, char **argv) {
                     else if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) ui_category(&ui, -1);
                     else if (b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) ui_category(&ui, 1);
                     else if (b == SDL_CONTROLLER_BUTTON_START) ui.quit = 1;
+                    else if (b == SDL_CONTROLLER_BUTTON_BACK) {
+                            run_onboarding(&cfg, win, &pad);
+                            for (int i = 0; i < ngames; i++) {
+                                if (games[i].tex)
+                                    SDL_DestroyTexture(games[i].tex);
+                            }
+                            ngames = 0;
+                            nrail = 0;
+                            load_lutris(&cfg);
+                            load_retroarch_history(&cfg);
+                            build_rail();
+                            ui.cat = 0;
+                            ui.focus = 0;
+                            ui.scroll = 0;
+                            rebuild_view(&ui);
+                    }
                     else if (b == SDL_CONTROLLER_BUTTON_Y) ui.searching = !ui.searching;
                     else if (b == SDL_CONTROLLER_BUTTON_X) {
                         if (ui.searching) {
@@ -1199,6 +1533,21 @@ int main(int argc, char **argv) {
                     else if (k == SDLK_DOWN) ui_move(&ui, 0, 1, cols);
                     else if (k == SDLK_TAB)
                         ui_category(&ui, (ev.key.keysym.mod & KMOD_SHIFT) ? -1 : 1);
+                    else if (k == SDLK_F1) {
+                        run_onboarding(&cfg, win, &pad);
+                        for (int i = 0; i < ngames; i++)
+                            if (games[i].tex)
+                                SDL_DestroyTexture(games[i].tex);
+                        ngames = 0;
+                        nrail = 0;
+                        load_lutris(&cfg);
+                        load_retroarch_history(&cfg);
+                        build_rail();
+                        ui.cat = 0;
+                        ui.focus = 0;
+                        ui.scroll = 0;
+                        rebuild_view(&ui);
+                    }
                     else if (k == SDLK_q && !ui.searching) ui.quit = 1;
                     else if (k == SDLK_ESCAPE) {
                         if (ui.searching) ui.searching = 0;

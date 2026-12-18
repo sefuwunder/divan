@@ -29,6 +29,16 @@ in a 64-texture LRU cache.
   `lutris lutris:rungameid/<id>` so Lutris sets up its runner.
 - divan hides while the game runs and comes back when it exits.
 
+## Onboarding
+
+First run (or whenever `pga.db` isn't where divan expects) opens a
+setup screen: Lutris data/config directories, RetroArch directory,
+and both binaries, each with a live found/not-found check. Flatpak
+and Snap locations are auto-detected and pre-filled. Edit any field
+with the on-screen keyboard (A edit, X backspace, Y case, B done) or
+a real keyboard; Y saves to `~/.config/divan/config.ini`. Reopen any
+time with the pad's Back button, F1, or `--setup`.
+
 ## Controls (Xbox pad; keyboard mirrors)
 
 | Pad | Key | Action |
@@ -40,6 +50,7 @@ in a 64-texture LRU cache.
 | X | F | Favorite (writes back to `pga.db`) |
 | Y | S or / | Search (on-screen keyboard; X = backspace) |
 | Start | Q | Quit |
+| Back | F1 | Setup / directories |
 
 ## Build & run
 
