@@ -1,0 +1,73 @@
+# divan
+
+A couch UI for **Lutris runners + RetroArch**, built for an Xbox
+controller on a TV and a minimal memory/CPU footprint.
+
+One C file (`src/main.c`, ~1,200 lines) on SDL2 + sqlite3 +
+vendored stb_image. No daemon, no Electron, no web view. Idle CPU is
+~zero — the event loop sleeps and only renders while an animation
+settles. Coverart is decoded once, downscaled to tile size, and held
+in a 64-texture LRU cache.
+
+## What it shows
+
+- **Recent / Favorites / RetroArch / All Games** rail, then your
+  Lutris categories and platforms (3+ games), LB/RB to switch.
+- Games come straight from Lutris' `pga.db`; coverart from
+  `~/.local/share/lutris/coverart/` (banner/icon fallback).
+- **RetroArch** category reads `content_history.lpl` directly and
+  launches `retroarch -L <core> <content>`, borrowing coverart from a
+  same-named Lutris game when one exists (pairs well with
+  [lutris-retroarch-history](https://github.com/sefuwunder/lutris-retroarch-history)).
+- Focused game shows platform, year, runner, and hours played.
+
+## Launching
+
+- **Linux runner** games exec directly from their Lutris YAML
+  (`exe`/`args`/`working_dir`) — no Lutris process in between.
+- **Other runners** (wine, libretro, …) go through
+  `lutris lutris:rungameid/<id>` so Lutris sets up its runner.
+- divan hides while the game runs and comes back when it exits.
+
+## Controls (Xbox pad; keyboard mirrors)
+
+| Pad | Key | Action |
+|---|---|---|
+| D-pad / left stick | Arrows | Move |
+| A | Enter | Play |
+| B | Esc | Back / clear search / quit |
+| LB / RB | Tab / Shift-Tab | Category |
+| X | F | Favorite (writes back to `pga.db`) |
+| Y | S or / | Search (on-screen keyboard; X = backspace) |
+| Start | Q | Quit |
+
+## Build & run
+
+```sh
+sudo apt install libsdl2-dev libsqlite3-dev
+make
+./divan              # fullscreen
+./divan --windowed
+make install         # ~/.local/bin/divan + desktop entry
+make test            # fixture DB + headless smoke run
+```
+
+## Config
+
+`~/.config/divan/config.ini`, all optional:
+
+```ini
+fullscreen=1
+tile_w=220
+font=/path/to/font.ttf
+retroarch_bin=retroarch
+lutris_bin=lutris
+lutris_data=~/.local/share/lutris
+lutris_config=~/.config/lutris
+retroarch_dir=~/.config/retroarch
+```
+
+Paths also honour `XDG_DATA_HOME` / `XDG_CONFIG_HOME`, and
+`--lutris-data`, `--lutris-config`, `--retroarch-dir` flags.
+`--dump` prints the library it found; `--screenshot file.bmp` renders
+one frame (used for the preview below).

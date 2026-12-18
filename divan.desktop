@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=divan
+Comment=Couch UI for Lutris + RetroArch
+Exec=divan
+Icon=applications-games
+Categories=Game;
+Terminal=false

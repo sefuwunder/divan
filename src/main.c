@@ -1,0 +1,1268 @@
+/* divan — a couch UI for Lutris runners + RetroArch.
+ *
+ * Single C file, SDL2 + sqlite3 + stb_image. Designed for an
+ * Xbox controller on a TV: full-screen coverart grid, category rail,
+ * on-screen search keyboard, launch-and-return. Idle CPU is ~zero:
+ * the event loop sleeps in SDL_WaitEventTimeout and only renders while
+ * an animation is settling. Coverart is decoded once, downscaled to
+ * tile size, and kept in a capped LRU texture cache.
+ *
+ * Keys / pad:  D-pad + left stick move, A/Enter launch, B/Esc back,
+ * LB/RB (or Tab) switch category, X favorite, Y search, Start quit.
+ * Keyboard arrows + Enter/Esc mirror the pad.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <SDL.h>
+#include <sqlite3.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "../vendor/stb_truetype.h"
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#include "../vendor/stb_image.h"
+
+/* ------------------------------------------------------------------ */
+/* small helpers                                                       */
+
+static char *xstrdup(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    memcpy(p, s, n);
+    return p;
+}
+static char *xstrndup(const char *s, size_t n) {
+    char *p = malloc(n + 1);
+    memcpy(p, s, n);
+    p[n] = 0;
+    return p;
+}
+static int ci_contains(const char *hay, const char *needle) {
+    if (!*needle) return 1;
+    size_t hn = strlen(hay), nn = strlen(needle);
+    if (nn > hn) return 0;
+    for (size_t i = 0; i + nn <= hn; i++) {
+        size_t j = 0;
+        while (j < nn && tolower((unsigned char)hay[i + j]) ==
+                             tolower((unsigned char)needle[j]))
+            j++;
+        if (j == nn) return 1;
+    }
+    return 0;
+}
+static char *path_join(const char *a, const char *b) {
+    size_t n = strlen(a) + strlen(b) + 2;
+    char *p = malloc(n);
+    snprintf(p, n, "%s/%s", a, b);
+    return p;
+}
+static int file_exists(const char *p) {
+    struct stat st;
+    return p && stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+static const char *home_dir(void) {
+    const char *h = getenv("HOME");
+    return h ? h : "/tmp";
+}
+
+/* ------------------------------------------------------------------ */
+/* config                                                              */
+
+typedef struct {
+    char *lutris_data;    /* ~/.local/share/lutris */
+    char *lutris_config;  /* ~/.config/lutris */
+    char *retroarch_dir;  /* ~/.config/retroarch */
+    char *retroarch_bin;  /* retroarch */
+    char *lutris_bin;     /* lutris */
+    char *font_path;      /* NULL = search */
+    int fullscreen;
+    int tile_w;           /* cover tile width px at 1080p scale */
+} Config;
+
+static void config_defaults(Config *c) {
+    const char *xdg_data = getenv("XDG_DATA_HOME");
+    const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
+    char buf[1024];
+    if (xdg_data && *xdg_data) snprintf(buf, sizeof buf, "%s/lutris", xdg_data);
+    else snprintf(buf, sizeof buf, "%s/.local/share/lutris", home_dir());
+    c->lutris_data = xstrdup(buf);
+    if (xdg_cfg && *xdg_cfg) snprintf(buf, sizeof buf, "%s/lutris", xdg_cfg);
+    else snprintf(buf, sizeof buf, "%s/.config/lutris", home_dir());
+    c->lutris_config = xstrdup(buf);
+    if (xdg_cfg && *xdg_cfg) snprintf(buf, sizeof buf, "%s/retroarch", xdg_cfg);
+    else snprintf(buf, sizeof buf, "%s/.config/retroarch", home_dir());
+    c->retroarch_dir = xstrdup(buf);
+    c->retroarch_bin = xstrdup("retroarch");
+    c->lutris_bin = xstrdup("lutris");
+    c->font_path = NULL;
+    c->fullscreen = 1;
+    c->tile_w = 220;
+}
+
+static void config_load(Config *c) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/.config/divan/config.ini", home_dir());
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        char *eq = strchr(line, '=');
+        if (!eq || line[0] == '#' || line[0] == ';') continue;
+        *eq = 0;
+        char *key = line, *val = eq + 1;
+        while (*key && isspace((unsigned char)*key)) key++;
+        char *end = key + strlen(key);
+        while (end > key && isspace((unsigned char)end[-1])) *--end = 0;
+        while (*val && isspace((unsigned char)*val)) val++;
+        end = val + strlen(val);
+        while (end > val && isspace((unsigned char)end[-1])) *--end = 0;
+        struct { const char *k; char **dst; } strs[] = {
+            {"lutris_data", &c->lutris_data},
+            {"lutris_config", &c->lutris_config},
+            {"retroarch_dir", &c->retroarch_dir},
+            {"retroarch_bin", &c->retroarch_bin},
+            {"lutris_bin", &c->lutris_bin},
+            {"font", &c->font_path},
+        };
+        for (size_t i = 0; i < sizeof strs / sizeof *strs; i++)
+            if (!strcmp(key, strs[i].k)) {
+                free(*strs[i].dst);
+                *strs[i].dst = xstrdup(val);
+            }
+        if (!strcmp(key, "fullscreen")) c->fullscreen = atoi(val);
+        if (!strcmp(key, "tile_w")) c->tile_w = atoi(val);
+    }
+    fclose(f);
+}
+
+/* ------------------------------------------------------------------ */
+/* game model                                                          */
+
+typedef struct Game {
+    long id;              /* lutris id, -1 for retroarch history */
+    char *name, *slug, *runner, *platform, *configpath, *directory;
+    char *categories;     /* comma-separated lutris categories */
+    int year, favorite, installed;
+    double playtime_h;
+    long lastplayed;
+    int is_retroarch;
+    char *ra_core, *ra_content;
+    char *art_path;       /* resolved coverart file or NULL */
+    SDL_Texture *tex;     /* cover texture (LRU cached) */
+    SDL_Texture *label;   /* name label texture */
+    int label_w;
+    long tex_used;        /* LRU tick */
+} Game;
+
+static Game *games = NULL;
+static int ngames = 0, games_cap = 0;
+
+static Game *game_new(void) {
+    if (ngames == games_cap) {
+        games_cap = games_cap ? games_cap * 2 : 128;
+        games = realloc(games, games_cap * sizeof *games);
+    }
+    Game *g = &games[ngames++];
+    memset(g, 0, sizeof *g);
+    g->id = -1;
+    g->installed = 1;
+    return g;
+}
+
+/* categories shown in the rail */
+static char **rail = NULL;
+static int nrail = 0;
+static void rail_add(const char *name) {
+    for (int i = 0; i < nrail; i++)
+        if (!strcmp(rail[i], name)) return;
+    rail = realloc(rail, (nrail + 1) * sizeof *rail);
+    rail[nrail++] = xstrdup(name);
+}
+
+/* ------------------------------------------------------------------ */
+/* lutris data                                                         */
+
+static char *find_art(const Config *c, const char *slug) {
+    if (!slug || !*slug) return NULL;
+    static const char *dirs[] = {"coverart", "banners", "icons"};
+    static const char *exts[] = {".jpg", ".png", ".jpeg", ".webp"};
+    for (size_t d = 0; d < 3; d++)
+        for (size_t e = 0; e < 4; e++) {
+            char rel[512];
+            snprintf(rel, sizeof rel, "%s/%s%s", dirs[d], slug, exts[e]);
+            char *p = path_join(c->lutris_data, rel);
+            if (file_exists(p)) return p;
+            free(p);
+        }
+    return NULL;
+}
+
+static int load_lutris(const Config *c) {
+    char *dbpath = path_join(c->lutris_data, "pga.db");
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(dbpath, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        fprintf(stderr, "divan: cannot open %s\n", dbpath);
+        free(dbpath);
+        return 0;
+    }
+    free(dbpath);
+    const char *sql =
+        "SELECT g.id, g.name, g.slug, g.runner, g.platform, g.year,"
+        " g.favorite, g.installed, g.playtime, g.lastplayed,"
+        " g.configpath, g.directory,"
+        " (SELECT group_concat(cat.name, ',') FROM categories cat"
+        "   JOIN games_categories gc ON gc.category_id = cat.id"
+        "   WHERE gc.game_id = g.id)"
+        " FROM games g ORDER BY g.name COLLATE NOCASE";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        /* older schema: no categories join */
+        sql = "SELECT id, name, slug, runner, platform, year, favorite,"
+              " installed, playtime, lastplayed, configpath, directory,"
+              " NULL FROM games ORDER BY name COLLATE NOCASE";
+        if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+            fprintf(stderr, "divan: pga.db query failed: %s\n",
+                    sqlite3_errmsg(db));
+            sqlite3_close(db);
+            return 0;
+        }
+    }
+    int count = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *name = sqlite3_column_text(st, 1);
+        if (!name) continue;
+        Game *g = game_new();
+        g->id = sqlite3_column_int64(st, 0);
+        g->name = xstrdup((const char *)name);
+        g->slug = xstrdup((const char *)sqlite3_column_text(st, 2));
+        g->runner = xstrdup((const char *)sqlite3_column_text(st, 3));
+        g->platform = xstrdup((const char *)sqlite3_column_text(st, 4));
+        g->year = sqlite3_column_int(st, 5);
+        g->favorite = sqlite3_column_int(st, 6);
+        g->installed = sqlite3_column_int(st, 7);
+        g->playtime_h = sqlite3_column_double(st, 8);
+        g->lastplayed = (long)sqlite3_column_int64(st, 9);
+        g->configpath = xstrdup((const char *)sqlite3_column_text(st, 10));
+        g->directory = xstrdup((const char *)sqlite3_column_text(st, 11));
+        g->categories = xstrdup((const char *)sqlite3_column_text(st, 12));
+        g->art_path = find_art(c, g->slug);
+        count++;
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return count;
+}
+
+static void lutris_set_favorite(const Config *c, Game *g) {
+    if (g->id < 0) return;
+    char *dbpath = path_join(c->lutris_data, "pga.db");
+    sqlite3 *db = NULL;
+    if (sqlite3_open(dbpath, &db) == SQLITE_OK) {
+        char sql[128];
+        snprintf(sql, sizeof sql,
+                 "UPDATE games SET favorite=%d WHERE id=%ld",
+                 g->favorite, g->id);
+        sqlite3_exec(db, sql, NULL, NULL, NULL);
+        sqlite3_close(db);
+    }
+    free(dbpath);
+}
+
+/* ------------------------------------------------------------------ */
+/* retroarch history                                                   */
+
+/* minimal JSON string extraction: find "key": "value" occurrences */
+static char *json_str_after(const char *p, const char *key, const char **next) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *k = strstr(p, pat);
+    if (!k) return NULL;
+    k += strlen(pat);
+    while (*k && *k != ':') k++;
+    if (*k != ':') return NULL;
+    k++;
+    while (*k && isspace((unsigned char)*k)) k++;
+    if (*k != '"') return NULL;
+    k++;
+    /* collect with unescaping */
+    size_t cap = 256, n = 0;
+    char *out = malloc(cap);
+    while (*k && *k != '"') {
+        char ch = *k++;
+        if (ch == '\\' && *k) {
+            char e = *k++;
+            switch (e) {
+                case 'n': ch = '\n'; break;
+                case 't': ch = '\t'; break;
+                case 'r': ch = '\r'; break;
+                case 'u': {
+                    unsigned code = 0;
+                    for (int i = 0; i < 4 && isxdigit((unsigned char)*k); i++, k++)
+                        code = code * 16 + (isdigit((unsigned char)*k)
+                                                ? *k - '0'
+                                                : tolower((unsigned char)*k) - 'a' + 10);
+                    if (code < 0x80) {
+                        ch = (char)code;
+                    } else { /* encode UTF-8 */
+                        if (n + 4 >= cap) { cap *= 2; out = realloc(out, cap); }
+                        if (code < 0x800) {
+                            out[n++] = (char)(0xC0 | (code >> 6));
+                            out[n++] = (char)(0x80 | (code & 0x3F));
+                        } else {
+                            out[n++] = (char)(0xE0 | (code >> 12));
+                            out[n++] = (char)(0x80 | ((code >> 6) & 0x3F));
+                            out[n++] = (char)(0x80 | (code & 0x3F));
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                default: ch = e; break;
+            }
+        }
+        if (n + 2 >= cap) { cap *= 2; out = realloc(out, cap); }
+        out[n++] = ch;
+    }
+    out[n] = 0;
+    if (next) *next = k;
+    return out;
+}
+
+static char *stem_of(const char *path) {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    const char *hash = strchr(base, '#');
+    const char *dot = strrchr(base, '.');
+    const char *end = hash ? hash : (dot && dot > base ? dot : base + strlen(base));
+    return xstrndup(base, (size_t)(end - base));
+}
+
+static int load_retroarch_history(const Config *c) {
+    char *lpl = path_join(c->retroarch_dir, "playlists/content_history.lpl");
+    FILE *f = fopen(lpl, "rb");
+    free(lpl);
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size <= 0 || size > 64 * 1024 * 1024) { fclose(f); return 0; }
+    char *buf = malloc(size + 1);
+    if (fread(buf, 1, size, f) != (size_t)size) { fclose(f); free(buf); return 0; }
+    buf[size] = 0;
+    fclose(f);
+
+    int count = 0;
+    const char *p = buf;
+    while (1) {
+        const char *next = NULL;
+        char *path = json_str_after(p, "path", &next);
+        if (!path) break;
+        p = next;
+        char *label = json_str_after(p, "label", &next);
+        if (label) p = next;
+        char *core = json_str_after(p, "core_path", &next);
+        if (core) p = next;
+        char *core_name = json_str_after(p, "core_name", &next);
+        if (core_name) p = next;
+        if (!core || !strcmp(core, "DETECT") || !*path) {
+            free(path); free(label); free(core); free(core_name);
+            continue;
+        }
+        /* dedup by content path */
+        int dup = 0;
+        for (int i = 0; i < ngames; i++)
+            if (games[i].is_retroarch && games[i].ra_content &&
+                !strcmp(games[i].ra_content, path)) { dup = 1; break; }
+        if (dup) { free(path); free(label); free(core); free(core_name); continue; }
+        Game *g = game_new();
+        g->is_retroarch = 1;
+        g->name = (label && *label) ? label : stem_of(path);
+        if (label && *label) { /* label used */ } else free(label);
+        g->slug = NULL;
+        g->runner = xstrdup("retroarch");
+        g->platform = core_name ? core_name : xstrdup("RetroArch");
+        g->ra_core = core;
+        g->ra_content = path;
+        g->categories = xstrdup("RetroArch History");
+        g->lastplayed = 2000000000L - count; /* history order = recency */
+        /* borrow coverart from a same-named lutris game */
+        for (int i = 0; i < ngames - 1; i++)
+            if (!games[i].is_retroarch && games[i].art_path &&
+                !strcasecmp(games[i].name, g->name)) {
+                g->art_path = xstrdup(games[i].art_path);
+                break;
+            }
+        count++;
+        if (count >= 200) break;
+    }
+    free(buf);
+    return count;
+}
+
+/* ------------------------------------------------------------------ */
+/* launching                                                           */
+
+/* split an args string respecting simple quotes */
+static int split_args(const char *s, char **argv, int max) {
+    int n = 0;
+    const char *p = s;
+    while (*p && n < max) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        char buf[1024];
+        size_t bi = 0;
+        char quote = 0;
+        while (*p && (quote || !isspace((unsigned char)*p))) {
+            if (quote && *p == quote) { quote = 0; p++; continue; }
+            if (!quote && (*p == '"' || *p == '\'')) { quote = *p++; continue; }
+            if (*p == '\\' && p[1]) p++;
+            if (bi + 1 < sizeof buf) buf[bi++] = *p;
+            p++;
+        }
+        buf[bi] = 0;
+        argv[n++] = xstrdup(buf);
+    }
+    return n;
+}
+
+/* read exe/args/working_dir from a lutris game YAML (linux runner) */
+static int yaml_linux_runner(const Config *c, const Game *g,
+                             char **exe, char **args, char **workdir) {
+    *exe = *args = *workdir = NULL;
+    if (!g->configpath) return 0;
+    char rel[512];
+    snprintf(rel, sizeof rel, "games/%s.yml", g->configpath);
+    char *path = path_join(c->lutris_config, rel);
+    FILE *f = fopen(path, "r");
+    free(path);
+    if (!f) return 0;
+    char line[2048];
+    int in_game = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (!isspace((unsigned char)line[0]) && line[0]) {
+            in_game = !strncmp(line, "game:", 5);
+            continue;
+        }
+        if (!in_game) continue;
+        char *p = line;
+        while (isspace((unsigned char)*p)) p++;
+        struct { const char *k; char **dst; } fields[] = {
+            {"exe:", exe}, {"args:", args}, {"working_dir:", workdir}};
+        for (size_t i = 0; i < 3; i++) {
+            size_t kl = strlen(fields[i].k);
+            if (!strncmp(p, fields[i].k, kl)) {
+                char *v = p + kl;
+                while (isspace((unsigned char)*v)) v++;
+                char *end = v + strlen(v);
+                while (end > v && isspace((unsigned char)end[-1])) *--end = 0;
+                if ((*v == '"' || *v == '\'') && end > v + 1 && end[-1] == *v) {
+                    v++;
+                    end[-1] = 0;
+                }
+                free(*fields[i].dst);
+                *fields[i].dst = xstrdup(v);
+            }
+        }
+    }
+    fclose(f);
+    return *exe && **exe;
+}
+
+static void launch_game(const Config *c, SDL_Window *win, Game *g) {
+    char *argv[64];
+    int argc = 0;
+    char *exe = NULL, *args = NULL, *workdir = NULL;
+    char rungame[64];
+    if (g->is_retroarch) {
+        argv[argc++] = c->retroarch_bin;
+        argv[argc++] = "-L";
+        argv[argc++] = g->ra_core;
+        argv[argc++] = g->ra_content;
+    } else if (g->runner && !strcmp(g->runner, "linux") &&
+               yaml_linux_runner(c, g, &exe, &args, &workdir)) {
+        /* direct exec: no lutris process in between */
+        argv[argc++] = exe;
+        if (args) argc += split_args(args, argv + argc, 60 - argc);
+    } else {
+        /* wine/libretro/etc: let lutris run its runner */
+        snprintf(rungame, sizeof rungame, "lutris:rungameid/%ld", g->id);
+        argv[argc++] = c->lutris_bin;
+        argv[argc++] = rungame;
+    }
+    argv[argc] = NULL;
+    fprintf(stderr, "divan: launching %s\n", g->name);
+    SDL_HideWindow(win);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (workdir && *workdir) { if (chdir(workdir) != 0) {} }
+        else if (g->directory && *g->directory) { if (chdir(g->directory) != 0) {} }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (pid > 0) {
+        int status;
+        while (waitpid(pid, &status, 0) < 0) {}
+    }
+    SDL_ShowWindow(win);
+    SDL_RaiseWindow(win);
+    free(exe); free(args); free(workdir);
+}
+
+/* ------------------------------------------------------------------ */
+/* rendering                                                           */
+
+static SDL_Renderer *ren = NULL;
+static long tex_tick = 0;
+#define TEX_CACHE_CAP 64
+
+static const SDL_Color COL_BG = {16, 16, 20, 255};
+static const SDL_Color COL_PANEL = {28, 28, 36, 255};
+static const SDL_Color COL_TEXT = {232, 230, 227, 255};
+static const SDL_Color COL_MUTED = {138, 135, 148, 255};
+static const SDL_Color COL_ACCENT = {232, 168, 124, 255}; /* peach */
+
+/* text via stb_truetype baked atlas (ASCII 32..127; other codepoints
+ * render as '?'), so SDL2_ttf is not a dependency */
+typedef struct {
+    stbtt_bakedchar glyphs[96];
+    SDL_Texture *atlas;
+    int size;
+} Font;
+static Font font_title, font_tab, font_meta, font_label, font_hint;
+static unsigned char *font_file = NULL;
+
+static int font_load(Font *f, float px) {
+    static unsigned char bitmap[512 * 512];
+    f->size = (int)px;
+    stbtt_BakeFontBitmap(font_file, 0, px, bitmap, 512, 512, 32, 96,
+                         f->glyphs);
+    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(
+        0, 512, 512, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!s) return 0;
+    unsigned char *dst = s->pixels;
+    for (int i = 0; i < 512 * 512; i++) {
+        dst[i * 4 + 0] = 255;
+        dst[i * 4 + 1] = 255;
+        dst[i * 4 + 2] = 255;
+        dst[i * 4 + 3] = bitmap[i];
+    }
+    f->atlas = SDL_CreateTextureFromSurface(ren, s);
+    SDL_FreeSurface(s);
+    if (f->atlas) SDL_SetTextureBlendMode(f->atlas, SDL_BLENDMODE_BLEND);
+    return f->atlas != NULL;
+}
+
+static int utf8_next(const char **p) {
+    const unsigned char *s = (const unsigned char *)*p;
+    if (!*s) return 0;
+    if (*s < 0x80) { *p += 1; return *s; }
+    int cp, n;
+    if ((*s & 0xE0) == 0xC0) { cp = *s & 0x1F; n = 1; }
+    else if ((*s & 0xF0) == 0xE0) { cp = *s & 0x0F; n = 2; }
+    else if ((*s & 0xF8) == 0xF0) { cp = *s & 0x07; n = 3; }
+    else { *p += 1; return '?'; }
+    for (int i = 0; i < n; i++) {
+        if ((s[1 + i] & 0xC0) != 0x80) { *p += 1; return '?'; }
+        cp = (cp << 6) | (s[1 + i] & 0x3F);
+    }
+    *p += n + 1;
+    return cp;
+}
+
+static int text_width(Font *f, const char *text) {
+    float w = 0;
+    const char *p = text;
+    int cp;
+    while ((cp = utf8_next(&p)) != 0) {
+        if (cp < 32 || cp > 127) cp = '?';
+        w += f->glyphs[cp - 32].xadvance;
+    }
+    return (int)w;
+}
+
+/* draw at (x, y) top-left; returns width */
+static int draw_text(Font *f, const char *text, int x, int y,
+                     SDL_Color color) {
+    SDL_SetTextureColorMod(f->atlas, color.r, color.g, color.b);
+    SDL_SetTextureAlphaMod(f->atlas, color.a);
+    float cx = (float)x, cy = (float)y + f->size * 0.8f;
+    const char *p = text;
+    int cp;
+    while ((cp = utf8_next(&p)) != 0) {
+        if (cp < 32 || cp > 127) cp = '?';
+        stbtt_aligned_quad q;
+        stbtt_GetBakedQuad(f->glyphs, 512, 512, cp - 32, &cx, &cy, &q, 1);
+        SDL_Rect src = {(int)(q.s0 * 512), (int)(q.t0 * 512),
+                        (int)((q.s1 - q.s0) * 512), (int)((q.t1 - q.t0) * 512)};
+        SDL_Rect dst = {(int)q.x0, (int)q.y0, (int)(q.x1 - q.x0),
+                        (int)(q.y1 - q.y0)};
+        if (src.w > 0 && src.h > 0)
+            SDL_RenderCopy(ren, f->atlas, &src, &dst);
+    }
+    return (int)(cx - x);
+}
+
+/* decode + downscale coverart to tile width, cache as texture */
+static SDL_Texture *cover_texture(Game *g, int tile_w) {
+    g->tex_used = ++tex_tick;
+    if (g->tex) return g->tex;
+    if (!g->art_path) return NULL;
+    int w, h, comp;
+    unsigned char *img = stbi_load(g->art_path, &w, &h, &comp, 4);
+    if (!img) return NULL;
+    int tw = tile_w, th = h * tile_w / (w ? w : 1);
+    if (th < 1) th = 1;
+    if (th > tile_w * 2) th = tile_w * 2;
+    unsigned char *small = malloc((size_t)tw * th * 4);
+    for (int y = 0; y < th; y++) {
+        int sy = y * h / th;
+        for (int x = 0; x < tw; x++) {
+            int sx = x * w / tw;
+            memcpy(small + ((size_t)y * tw + x) * 4,
+                   img + ((size_t)sy * w + sx) * 4, 4);
+        }
+    }
+    stbi_image_free(img);
+    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormatFrom(
+        small, tw, th, 32, tw * 4, SDL_PIXELFORMAT_RGBA32);
+    if (s) {
+        g->tex = SDL_CreateTextureFromSurface(ren, s);
+        SDL_FreeSurface(s);
+    }
+    free(small);
+    /* LRU eviction */
+    int cached = 0;
+    for (int i = 0; i < ngames; i++) if (games[i].tex) cached++;
+    while (cached > TEX_CACHE_CAP) {
+        Game *oldest = NULL;
+        for (int i = 0; i < ngames; i++)
+            if (games[i].tex && &games[i] != g &&
+                (!oldest || games[i].tex_used < oldest->tex_used))
+                oldest = &games[i];
+        if (!oldest) break;
+        SDL_DestroyTexture(oldest->tex);
+        oldest->tex = NULL;
+        if (oldest->label) {
+            SDL_DestroyTexture(oldest->label);
+            oldest->label = NULL;
+        }
+        cached--;
+    }
+    return g->tex;
+}
+
+static void fill_rect(int x, int y, int w, int h, SDL_Color c) {
+    SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
+    SDL_Rect r = {x, y, w, h};
+    SDL_RenderFillRect(ren, &r);
+}
+static void stroke_rect(int x, int y, int w, int h, SDL_Color c, int thick) {
+    SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
+    for (int i = 0; i < thick; i++) {
+        SDL_Rect r = {x + i, y + i, w - 2 * i, h - 2 * i};
+        SDL_RenderDrawRect(ren, &r);
+    }
+}
+
+/* placeholder tile: initial letter on panel color, hashed hue band */
+static void draw_placeholder(Game *g, SDL_Rect r) {
+    fill_rect(r.x, r.y, r.w, r.h, COL_PANEL);
+    unsigned hash = 5381;
+    for (const char *p = g->name; *p; p++) hash = hash * 33 + (unsigned char)*p;
+    SDL_Color band = {(Uint8)(90 + hash % 90), (Uint8)(70 + (hash >> 8) % 70),
+                      (Uint8)(90 + (hash >> 16) % 90), 255};
+    fill_rect(r.x, r.y + r.h - 10, r.w, 10, band);
+    char initial[2] = {(char)toupper((unsigned char)g->name[0]), 0};
+    int w = text_width(&font_title, initial);
+    draw_text(&font_title, initial, r.x + (r.w - w) / 2,
+              r.y + (r.h - font_title.size) / 2, COL_MUTED);
+}
+
+/* ------------------------------------------------------------------ */
+/* UI state                                                            */
+
+typedef struct {
+    int cat;              /* rail index */
+    int *view;            /* filtered game indices */
+    int nview, view_cap;
+    int focus;            /* index into view */
+    float scroll;         /* animated scroll offset px */
+    float focus_anim;     /* 0..1 pop animation */
+    char search[64];
+    int searching;        /* OSK open */
+    int osk_x, osk_y;
+    int quit;
+} UI;
+
+static int game_in_category(Game *g, const char *cat) {
+    if (!strcmp(cat, "All Games")) return !g->is_retroarch;
+    if (!strcmp(cat, "Recent")) return !g->is_retroarch && g->lastplayed > 0;
+    if (!strcmp(cat, "Favorites")) return g->favorite;
+    if (!strcmp(cat, "RetroArch")) return g->is_retroarch;
+    if (g->categories) {
+        /* comma list membership */
+        size_t cl = strlen(cat);
+        const char *p = g->categories;
+        while (*p) {
+            const char *comma = strchr(p, ',');
+            size_t len = comma ? (size_t)(comma - p) : strlen(p);
+            if (len == cl && !strncmp(p, cat, cl)) return 1;
+            if (!comma) break;
+            p = comma + 1;
+        }
+    }
+    if (g->platform && !strcmp(g->platform, cat)) return 1;
+    return 0;
+}
+
+static int cmp_recent(const void *a, const void *b) {
+    long la = games[*(const int *)a].lastplayed;
+    long lb = games[*(const int *)b].lastplayed;
+    return (lb > la) - (lb < la);
+}
+static int cmp_name(const void *a, const void *b) {
+    return strcasecmp(games[*(const int *)a].name, games[*(const int *)b].name);
+}
+
+static void rebuild_view(UI *ui) {
+    ui->nview = 0;
+    const char *cat = rail[ui->cat];
+    for (int i = 0; i < ngames; i++) {
+        Game *g = &games[i];
+        if (!g->installed && !g->is_retroarch) continue;
+        if (!game_in_category(g, cat)) continue;
+        if (ui->search[0] && !ci_contains(g->name, ui->search)) continue;
+        if (ui->nview == ui->view_cap) {
+            ui->view_cap = ui->view_cap ? ui->view_cap * 2 : 256;
+            ui->view = realloc(ui->view, ui->view_cap * sizeof(int));
+        }
+        ui->view[ui->nview++] = i;
+    }
+    if (!strcmp(cat, "Recent") || !strcmp(cat, "RetroArch"))
+        qsort(ui->view, ui->nview, sizeof(int), cmp_recent);
+    else
+        qsort(ui->view, ui->nview, sizeof(int), cmp_name);
+    if (ui->focus >= ui->nview) ui->focus = ui->nview ? ui->nview - 1 : 0;
+    if (ui->focus < 0) ui->focus = 0;
+}
+
+static void build_rail(void) {
+    rail_add("Recent");
+    rail_add("Favorites");
+    rail_add("RetroArch");
+    rail_add("All Games");
+    /* lutris categories, then platforms with >= 3 games */
+    for (int i = 0; i < ngames; i++) {
+        if (!games[i].categories || games[i].is_retroarch) continue;
+        char *copy = xstrdup(games[i].categories);
+        for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ","))
+            if (strcmp(tok, "RetroArch History")) rail_add(tok);
+        free(copy);
+    }
+    for (int i = 0; i < ngames; i++) {
+        const char *p = games[i].platform;
+        if (!p || !*p || games[i].is_retroarch) continue;
+        int n = 0;
+        for (int j = 0; j < ngames; j++)
+            if (games[j].platform && !strcmp(games[j].platform, p)) n++;
+        if (n >= 3) rail_add(p);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* frame                                                               */
+
+static const char *OSK_ROWS[] = {
+    "1234567890",
+    "qwertyuiop",
+    "asdfghjkl-",
+    "zxcvbnm .",
+};
+#define OSK_COLS 10
+#define OSK_ROWS_N 4
+
+static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
+    SDL_SetRenderDrawColor(ren, COL_BG.r, COL_BG.g, COL_BG.b, 255);
+    SDL_RenderClear(ren);
+    float scale = H / 1080.0f;
+    if (scale < 0.5f) scale = 0.5f;
+    int margin = (int)(64 * scale);
+    int header_h = (int)(110 * scale);
+    int footer_h = (int)(64 * scale);
+
+    /* header: category rail */
+    int x = margin;
+    for (int i = 0; i < nrail; i++) {
+        SDL_Color col = i == ui->cat ? COL_ACCENT : COL_MUTED;
+        int w = draw_text(&font_tab, rail[i], x, (int)(36 * scale), col);
+        if (i == ui->cat)
+            fill_rect(x, (int)(36 * scale) + font_tab.size + 6, w, 3,
+                      COL_ACCENT);
+        x += w + (int)(36 * scale);
+        if (x > W - margin) break;
+    }
+    if (ui->search[0]) {
+        char buf[96];
+        snprintf(buf, sizeof buf, "Search: %s", ui->search);
+        int w = text_width(&font_tab, buf);
+        draw_text(&font_tab, buf, W - margin - w, (int)(36 * scale),
+                  COL_TEXT);
+    }
+
+    /* grid geometry */
+    int tile_w = (int)(cfg->tile_w * scale);
+    int tile_h = tile_w * 4 / 3;
+    int gap = (int)(28 * scale);
+    int label_h = (int)(30 * scale);
+    int cols = (W - 2 * margin + gap) / (tile_w + gap);
+    if (cols < 1) cols = 1;
+    int grid_y = header_h;
+    int grid_h = H - header_h - footer_h - (int)(120 * scale);
+    int row_h = tile_h + label_h + gap;
+
+    /* scroll to keep focus visible */
+    int focus_row = cols ? ui->focus / cols : 0;
+    float target = focus_row * row_h - row_h;
+    if (target < 0) target = 0;
+    int rows = (ui->nview + cols - 1) / cols;
+    float max_scroll = rows * row_h - grid_h;
+    if (max_scroll < 0) max_scroll = 0;
+    if (target > max_scroll) target = max_scroll;
+    ui->scroll += (target - ui->scroll) * 0.22f;
+    if (fabsf(target - ui->scroll) < 0.5f) ui->scroll = target;
+    ui->focus_anim += (1.0f - ui->focus_anim) * 0.25f;
+    if (ui->focus_anim > 0.99f) ui->focus_anim = 1.0f;
+
+    if (ui->nview == 0) {
+        draw_text(&font_title, "Nothing here yet", margin, grid_y + 40, COL_MUTED);
+    }
+
+    for (int i = 0; i < ui->nview; i++) {
+        int col = i % cols, row = i / cols;
+        int tx = margin + col * (tile_w + gap);
+        int ty = grid_y + row * row_h - (int)ui->scroll;
+        if (ty + tile_h + label_h < grid_y || ty > grid_y + grid_h) continue;
+        Game *g = &games[ui->view[i]];
+        int focused = i == ui->focus;
+        float pop = focused ? 1.0f + 0.05f * ui->focus_anim : 1.0f;
+        int dw = (int)(tile_w * pop), dh = (int)(tile_h * pop);
+        SDL_Rect r = {tx - (dw - tile_w) / 2, ty - (dh - tile_h) / 2, dw, dh};
+        SDL_Texture *tex = cover_texture(g, tile_w);
+        if (tex) {
+            int tw, th;
+            SDL_QueryTexture(tex, NULL, NULL, &tw, &th);
+            /* cover-crop into tile */
+            float src_ar = (float)tw / th, dst_ar = (float)dw / dh;
+            SDL_Rect src = {0, 0, tw, th};
+            if (src_ar > dst_ar) {
+                src.w = (int)(th * dst_ar);
+                src.x = (tw - src.w) / 2;
+            } else {
+                src.h = (int)(tw / dst_ar);
+                src.y = (th - src.h) / 2;
+            }
+            SDL_RenderCopy(ren, tex, &src, &r);
+        } else {
+            draw_placeholder(g, r);
+        }
+        if (focused) stroke_rect(r.x - 3, r.y - 3, r.w + 6, r.h + 6,
+                                 COL_ACCENT, 3);
+        if (g->favorite)
+            fill_rect(tx + tile_w - 18, ty + 8, 10, 10, COL_ACCENT);
+        /* label, clipped to tile width */
+        {
+            SDL_Rect clip = {tx, ty + tile_h + 4, tile_w, label_h};
+            SDL_RenderSetClipRect(ren, &clip);
+            draw_text(&font_label, g->name, tx, ty + tile_h + 6,
+                      focused ? COL_TEXT : COL_MUTED);
+            SDL_RenderSetClipRect(ren, NULL);
+        }
+    }
+
+    /* focused game meta */
+    if (ui->nview > 0) {
+        Game *g = &games[ui->view[ui->focus]];
+        int meta_y = H - footer_h - (int)(104 * scale);
+        draw_text(&font_title, g->name, margin, meta_y, COL_TEXT);
+        char meta[512] = "";
+        if (g->platform && *g->platform) {
+            strncat(meta, g->platform, sizeof meta - strlen(meta) - 1);
+        }
+        if (g->year > 0) {
+            char tmp[32];
+            snprintf(tmp, sizeof tmp, "%s%d", meta[0] ? "  ·  " : "", g->year);
+            strncat(meta, tmp, sizeof meta - strlen(meta) - 1);
+        }
+        if (g->runner && *g->runner && !g->is_retroarch) {
+            char tmp[128];
+            snprintf(tmp, sizeof tmp, "%s%s runner", meta[0] ? "  ·  " : "",
+                     g->runner);
+            strncat(meta, tmp, sizeof meta - strlen(meta) - 1);
+        }
+        if (g->playtime_h >= 0.05) {
+            char tmp[64];
+            snprintf(tmp, sizeof tmp, "  ·  %.1f h played", g->playtime_h);
+            strncat(meta, tmp, sizeof meta - strlen(meta) - 1);
+        }
+        draw_text(&font_meta, meta, margin, meta_y + (int)(52 * scale),
+                  COL_MUTED);
+    }
+
+    /* footer hints */
+    draw_text(&font_hint,
+              "A Play    B Back    LB/RB Category    X Favorite    "
+              "Y Search    Start Quit",
+              margin, H - footer_h + (int)(16 * scale), COL_MUTED);
+
+    /* on-screen keyboard */
+    if (ui->searching) {
+        int kw = (int)(72 * scale), kh = (int)(64 * scale);
+        int panel_w = OSK_COLS * kw + 40, panel_h = OSK_ROWS_N * kh + 120;
+        int px = (W - panel_w) / 2, py = (H - panel_h) / 2;
+        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+        SDL_Color dim = {0, 0, 0, 180};
+        fill_rect(0, 0, W, H, dim);
+        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+        fill_rect(px, py, panel_w, panel_h, COL_PANEL);
+        char buf[96];
+        snprintf(buf, sizeof buf, "Search: %s_", ui->search);
+        draw_text(&font_tab, buf, px + 20, py + 16, COL_TEXT);
+        for (int r = 0; r < OSK_ROWS_N; r++)
+            for (int col = 0; col < OSK_COLS; col++) {
+                char ch = OSK_ROWS[r][col];
+                if (!ch) continue;
+                int kx = px + 20 + col * kw, ky = py + 80 + r * kh;
+                if (col == ui->osk_x && r == ui->osk_y)
+                    stroke_rect(kx, ky, kw - 8, kh - 8, COL_ACCENT, 3);
+                char s[2] = {ch, 0};
+                draw_text(&font_tab, s, kx + kw / 2 - 10, ky + 12, COL_TEXT);
+            }
+        draw_text(&font_hint, "A Type    X Backspace    B Done",
+                  px + 20, py + panel_h - 36, COL_MUTED);
+    }
+    SDL_RenderPresent(ren);
+}
+
+/* ------------------------------------------------------------------ */
+/* input                                                               */
+
+static void ui_move(UI *ui, int dx, int dy, int cols) {
+    if (ui->searching) {
+        ui->osk_x += dx;
+        ui->osk_y += dy;
+        if (ui->osk_x < 0) ui->osk_x = OSK_COLS - 1;
+        if (ui->osk_x >= OSK_COLS) ui->osk_x = 0;
+        if (ui->osk_y < 0) ui->osk_y = OSK_ROWS_N - 1;
+        if (ui->osk_y >= OSK_ROWS_N) ui->osk_y = 0;
+        return;
+    }
+    if (ui->nview == 0) return;
+    int f = ui->focus + dx + dy * cols;
+    if (dx && (f / cols) != (ui->focus / cols)) return; /* no row wrap */
+    if (f < 0) f = 0;
+    if (f >= ui->nview) f = ui->nview - 1;
+    if (f != ui->focus) {
+        ui->focus = f;
+        ui->focus_anim = 0;
+    }
+}
+
+static void ui_category(UI *ui, int dir) {
+    ui->cat = (ui->cat + dir + nrail) % nrail;
+    ui->focus = 0;
+    ui->scroll = 0;
+    ui->focus_anim = 0;
+    rebuild_view(ui);
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                                */
+
+static const char *find_font(const Config *c) {
+    static const char *candidates[] = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        NULL,
+    };
+    if (c->font_path && file_exists(c->font_path)) return c->font_path;
+    const char *env = getenv("DIVAN_FONT");
+    if (env && file_exists(env)) return env;
+    for (int i = 0; candidates[i]; i++)
+        if (file_exists(candidates[i])) return candidates[i];
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    Config cfg;
+    config_defaults(&cfg);
+    config_load(&cfg);
+    int smoke = 0, dump = 0;
+    const char *screenshot = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--windowed")) cfg.fullscreen = 0;
+        else if (!strcmp(argv[i], "--fullscreen")) cfg.fullscreen = 1;
+        else if (!strcmp(argv[i], "--smoke")) smoke = 3;
+        else if (!strcmp(argv[i], "--dump")) dump = 1;
+        else if (!strcmp(argv[i], "--screenshot") && i + 1 < argc)
+            screenshot = argv[++i];
+        else if (!strcmp(argv[i], "--lutris-data") && i + 1 < argc) {
+            free(cfg.lutris_data);
+            cfg.lutris_data = xstrdup(argv[++i]);
+        } else if (!strcmp(argv[i], "--lutris-config") && i + 1 < argc) {
+            free(cfg.lutris_config);
+            cfg.lutris_config = xstrdup(argv[++i]);
+        } else if (!strcmp(argv[i], "--retroarch-dir") && i + 1 < argc) {
+            free(cfg.retroarch_dir);
+            cfg.retroarch_dir = xstrdup(argv[++i]);
+        } else if (!strcmp(argv[i], "--help")) {
+            printf("divan — couch UI for Lutris + RetroArch\n"
+                   "  --windowed  --fullscreen  --smoke  --dump\n"
+                   "  --screenshot FILE.bmp\n"
+                   "  --lutris-data DIR  --lutris-config DIR\n"
+                   "  --retroarch-dir DIR\n"
+                   "Config: ~/.config/divan/config.ini\n");
+            return 0;
+        }
+    }
+
+    int n_lutris = load_lutris(&cfg);
+    int n_ra = load_retroarch_history(&cfg);
+    build_rail();
+    fprintf(stderr, "divan: %d lutris games, %d retroarch history entries\n",
+            n_lutris, n_ra);
+    if (dump) {
+        for (int i = 0; i < ngames; i++)
+            printf("%s\t%s\t%s\t%s\n", games[i].is_retroarch ? "retroarch" : "lutris",
+                   games[i].name, games[i].platform ? games[i].platform : "",
+                   games[i].art_path ? "art" : "no-art");
+        printf("rail:");
+        for (int i = 0; i < nrail; i++) printf(" %s |", rail[i]);
+        printf("\n");
+        return 0;
+    }
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
+        fprintf(stderr, "divan: SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    const char *font = find_font(&cfg);
+    if (!font) {
+        fprintf(stderr, "divan: no font found (set DIVAN_FONT or font= in config)\n");
+        return 1;
+    }
+    {
+        FILE *ff = fopen(font, "rb");
+        if (!ff) {
+            fprintf(stderr, "divan: cannot open font %s\n", font);
+            return 1;
+        }
+        fseek(ff, 0, SEEK_END);
+        long fsize = ftell(ff);
+        fseek(ff, 0, SEEK_SET);
+        font_file = malloc(fsize);
+        if (fread(font_file, 1, fsize, ff) != (size_t)fsize) {
+            fprintf(stderr, "divan: cannot read font %s\n", font);
+            return 1;
+        }
+        fclose(ff);
+    }
+
+    SDL_Window *win = SDL_CreateWindow(
+        "divan", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1920, 1080,
+        SDL_WINDOW_SHOWN | (cfg.fullscreen && !smoke && !screenshot
+                                ? SDL_WINDOW_FULLSCREEN_DESKTOP
+                                : SDL_WINDOW_RESIZABLE));
+    if (!win) {
+        fprintf(stderr, "divan: window failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    ren = SDL_CreateRenderer(win, -1,
+                             SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    if (!ren) {
+        fprintf(stderr, "divan: renderer failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    if (!font_load(&font_title, 40) || !font_load(&font_tab, 26) ||
+        !font_load(&font_meta, 24) || !font_load(&font_label, 19) ||
+        !font_load(&font_hint, 20)) {
+        fprintf(stderr, "divan: font atlas failed\n");
+        return 1;
+    }
+    SDL_ShowCursor(SDL_DISABLE);
+
+    SDL_GameController *pad = NULL;
+    for (int i = 0; i < SDL_NumJoysticks(); i++)
+        if (SDL_IsGameController(i)) {
+            pad = SDL_GameControllerOpen(i);
+            if (pad) break;
+        }
+
+    UI ui;
+    memset(&ui, 0, sizeof ui);
+    ui.cat = 0;
+    rebuild_view(&ui);
+    if (ui.nview == 0 && nrail > 3) { ui.cat = 3; rebuild_view(&ui); }
+
+    int W = 1920, H = 1080;
+    Uint32 last_stick = 0;
+    int frames = 0;
+    while (!ui.quit) {
+        SDL_GetWindowSize(win, &W, &H);
+        float scale = H / 1080.0f;
+        if (scale < 0.5f) scale = 0.5f;
+        int tile_w = (int)(cfg.tile_w * scale);
+        int cols = (W - 2 * (int)(64 * scale) + (int)(28 * scale)) /
+                   (tile_w + (int)(28 * scale));
+        if (cols < 1) cols = 1;
+
+        int animating = ui.focus_anim < 1.0f;
+        SDL_Event ev;
+        int got = animating ? SDL_PollEvent(&ev)
+                            : SDL_WaitEventTimeout(&ev, 250);
+        if (got) {
+            do {
+                switch (ev.type) {
+                case SDL_QUIT:
+                    ui.quit = 1;
+                    break;
+                case SDL_CONTROLLERDEVICEADDED:
+                    if (!pad) pad = SDL_GameControllerOpen(ev.cdevice.which);
+                    break;
+                case SDL_CONTROLLERDEVICEREMOVED:
+                    if (pad) { SDL_GameControllerClose(pad); pad = NULL; }
+                    break;
+                case SDL_CONTROLLERBUTTONDOWN: {
+                    Uint8 b = ev.cbutton.button;
+                    if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT) ui_move(&ui, -1, 0, cols);
+                    else if (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) ui_move(&ui, 1, 0, cols);
+                    else if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) ui_move(&ui, 0, -1, cols);
+                    else if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) ui_move(&ui, 0, 1, cols);
+                    else if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) ui_category(&ui, -1);
+                    else if (b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) ui_category(&ui, 1);
+                    else if (b == SDL_CONTROLLER_BUTTON_START) ui.quit = 1;
+                    else if (b == SDL_CONTROLLER_BUTTON_Y) ui.searching = !ui.searching;
+                    else if (b == SDL_CONTROLLER_BUTTON_X) {
+                        if (ui.searching) {
+                            size_t n = strlen(ui.search);
+                            if (n) ui.search[n - 1] = 0;
+                            rebuild_view(&ui);
+                        } else if (ui.nview) {
+                            Game *g = &games[ui.view[ui.focus]];
+                            g->favorite = !g->favorite;
+                            lutris_set_favorite(&cfg, g);
+                            if (!strcmp(rail[ui.cat], "Favorites"))
+                                rebuild_view(&ui);
+                        }
+                    } else if (b == SDL_CONTROLLER_BUTTON_B) {
+                        if (ui.searching) ui.searching = 0;
+                        else if (ui.search[0]) {
+                            ui.search[0] = 0;
+                            rebuild_view(&ui);
+                        } else ui.quit = 1;
+                    } else if (b == SDL_CONTROLLER_BUTTON_A) {
+                        if (ui.searching) {
+                            char ch = OSK_ROWS[ui.osk_y][ui.osk_x];
+                            size_t n = strlen(ui.search);
+                            if (ch && n + 1 < sizeof ui.search) {
+                                ui.search[n] = ch;
+                                ui.search[n + 1] = 0;
+                                ui.focus = 0;
+                                rebuild_view(&ui);
+                            }
+                        } else if (ui.nview) {
+                            launch_game(&cfg, win, &games[ui.view[ui.focus]]);
+                        }
+                    }
+                    break;
+                }
+                case SDL_KEYDOWN: {
+                    SDL_Keycode k = ev.key.keysym.sym;
+                    if (k == SDLK_LEFT) ui_move(&ui, -1, 0, cols);
+                    else if (k == SDLK_RIGHT) ui_move(&ui, 1, 0, cols);
+                    else if (k == SDLK_UP) ui_move(&ui, 0, -1, cols);
+                    else if (k == SDLK_DOWN) ui_move(&ui, 0, 1, cols);
+                    else if (k == SDLK_TAB)
+                        ui_category(&ui, (ev.key.keysym.mod & KMOD_SHIFT) ? -1 : 1);
+                    else if (k == SDLK_q && !ui.searching) ui.quit = 1;
+                    else if (k == SDLK_ESCAPE) {
+                        if (ui.searching) ui.searching = 0;
+                        else if (ui.search[0]) { ui.search[0] = 0; rebuild_view(&ui); }
+                        else ui.quit = 1;
+                    } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
+                        if (!ui.searching && ui.nview)
+                            launch_game(&cfg, win, &games[ui.view[ui.focus]]);
+                    } else if (k == SDLK_f && !ui.searching && ui.nview) {
+                        Game *g = &games[ui.view[ui.focus]];
+                        g->favorite = !g->favorite;
+                        lutris_set_favorite(&cfg, g);
+                    } else if (k == SDLK_SLASH || k == SDLK_s) {
+                        if (!ui.searching) ui.searching = 1;
+                    } else if (ui.searching && k == SDLK_BACKSPACE) {
+                        size_t n = strlen(ui.search);
+                        if (n) ui.search[n - 1] = 0;
+                        rebuild_view(&ui);
+                    } else if (ui.searching && k >= SDLK_a && k <= SDLK_z) {
+                        size_t n = strlen(ui.search);
+                        if (n + 1 < sizeof ui.search) {
+                            ui.search[n] = (char)k;
+                            ui.search[n + 1] = 0;
+                            ui.focus = 0;
+                            rebuild_view(&ui);
+                        }
+                    }
+                    break;
+                }
+                }
+            } while (SDL_PollEvent(&ev));
+        }
+        /* left stick with repeat delay */
+        if (pad) {
+            Uint32 now = SDL_GetTicks();
+            Sint16 ax = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
+            Sint16 ay = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
+            if (now - last_stick > 180 && (abs(ax) > 16000 || abs(ay) > 16000)) {
+                if (abs(ax) > abs(ay)) ui_move(&ui, ax > 0 ? 1 : -1, 0, cols);
+                else ui_move(&ui, 0, ay > 0 ? 1 : -1, cols);
+                last_stick = now;
+            }
+        }
+        draw_frame(&cfg, &ui, W, H);
+        frames++;
+        if (screenshot && frames >= 2) {
+            SDL_Surface *shot = SDL_CreateRGBSurfaceWithFormat(
+                0, W, H, 32, SDL_PIXELFORMAT_RGBA32);
+            if (shot) {
+                /* re-render into backbuffer then read */
+                draw_frame(&cfg, &ui, W, H);
+                if (SDL_RenderReadPixels(ren, NULL, SDL_PIXELFORMAT_RGBA32,
+                                         shot->pixels, shot->pitch) == 0)
+                    SDL_SaveBMP(shot, screenshot);
+                SDL_FreeSurface(shot);
+            }
+            break;
+        }
+        if (smoke && frames >= smoke) break;
+    }
+
+    if (pad) SDL_GameControllerClose(pad);
+    SDL_DestroyRenderer(ren);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    return 0;
+}
