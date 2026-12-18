@@ -1020,8 +1020,17 @@ static int yaml_linux_runner(const Config *c, const Game *g,
                 char *end = v + strlen(v);
                 while (end > v && isspace((unsigned char)end[-1])) *--end = 0;
                 if ((*v == '"' || *v == '\'') && end > v + 1 && end[-1] == *v) {
+                    int sq = *v == '\'';
                     v++;
                     end[-1] = 0;
+                    if (sq) { /* YAML '' -> ' */
+                        char *r = v, *w = v;
+                        while (*r) {
+                            if (r[0] == '\'' && r[1] == '\'') r++;
+                            *w++ = *r++;
+                        }
+                        *w = 0;
+                    }
                 }
                 free(*fields[i].dst);
                 *fields[i].dst = xstrdup(v);
@@ -1055,7 +1064,30 @@ static void launch_game(const Config *c, SDL_Window *win,
         argv[argc++] = rungame;
     }
     argv[argc] = NULL;
-    fprintf(stderr, "divan: launching %s\n", g->name);
+    /* RetroArch-history entries carry no working_dir; cores like
+     * linuxloader load game data relative to cwd, so run from the
+     * content's directory (divan's own cwd made VF5 exit(1)). */
+    if (g->is_retroarch && g->ra_content) {
+        const char *slash = strrchr(g->ra_content, '/');
+        if (slash && slash != g->ra_content)
+            workdir = xstrndup(g->ra_content,
+                               (size_t)(slash - g->ra_content));
+    }
+    if (workdir) {
+        char *expanded = expand_home(workdir);
+        free(workdir);
+        workdir = expanded;
+    }
+    if (exe) {
+        char *expanded = expand_home(exe);
+        free(exe);
+        exe = expanded;
+        argv[0] = exe;
+    }
+    fprintf(stderr, "divan: launching %s (cwd %s):", g->name,
+            workdir ? workdir : ".");
+    for (int i = 0; i < argc; i++) fprintf(stderr, " %s", argv[i]);
+    fprintf(stderr, "\n");
     /* Drop input queued up to the launch press, then hide. While the
      * game runs we block in waitpid and SDL does not poll, so every
      * pad/key press during play -- including the combo used to exit
@@ -1064,22 +1096,49 @@ static void launch_game(const Config *c, SDL_Window *win,
      * back, A relaunches the game. That was the unclean exit. */
     SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
     SDL_HideWindow(win);
+    char logpath[1200];
+    {
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        char dir[1100], cmd[1300];
+        if (xdg && *xdg) snprintf(dir, sizeof dir, "%s/divan", xdg);
+        else snprintf(dir, sizeof dir, "%s/.cache/divan", home_dir());
+        snprintf(cmd, sizeof cmd, "mkdir -p '%s'", dir);
+        if (system(cmd) != 0) {}
+        snprintf(logpath, sizeof logpath, "%s/last-launch.log", dir);
+    }
     pid_t pid = fork();
     if (pid == 0) {
         if (workdir && *workdir) { if (chdir(workdir) != 0) {} }
-        else if (g->directory && *g->directory) { if (chdir(g->directory) != 0) {} }
+        else if (g->directory && *g->directory) {
+            char *d = expand_home(g->directory);
+            if (chdir(d) != 0) {}
+            free(d);
+        }
+        int logfd = open(logpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (logfd >= 0) {
+            dup2(logfd, STDERR_FILENO);
+            close(logfd);
+        }
         execvp(argv[0], argv);
         _exit(127);
     }
     if (pid > 0) {
         int status;
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        if (WIFEXITED(status))
+        if (WIFEXITED(status)) {
             fprintf(stderr, "divan: %s exited (%d)\n", g->name,
                     WEXITSTATUS(status));
-        else if (WIFSIGNALED(status))
+            if (WEXITSTATUS(status) != 0)
+                snprintf(radio_status, sizeof radio_status,
+                         "%s exited (%d) - see %s", g->name,
+                         WEXITSTATUS(status), logpath);
+        } else if (WIFSIGNALED(status)) {
             fprintf(stderr, "divan: %s killed by signal %d\n", g->name,
                     WTERMSIG(status));
+            snprintf(radio_status, sizeof radio_status,
+                     "%s killed by signal %d - see %s", g->name,
+                     WTERMSIG(status), logpath);
+        }
     }
     /* Let the game window finish tearing down, discard everything
      * that queued while it ran, then take the screen back. */
