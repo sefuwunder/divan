@@ -219,20 +219,48 @@ static int load_lutris(const Config *c) {
         return 0;
     }
     free(dbpath);
-    const char *sql =
-        "SELECT g.id, g.name, g.slug, g.runner, g.platform, g.year,"
-        " g.favorite, g.installed, g.playtime, g.lastplayed,"
-        " g.configpath, g.directory,"
-        " (SELECT group_concat(cat.name, ',') FROM categories cat"
-        "   JOIN games_categories gc ON gc.category_id = cat.id"
-        "   WHERE gc.game_id = g.id)"
-        " FROM games g ORDER BY g.name COLLATE NOCASE";
+    /* schema varies across Lutris versions (favorite/playtime/... may
+     * be absent): introspect and select NULL for missing columns */
+    char cols[2048] = "";
+    {
+        sqlite3_stmt *pragma = NULL;
+        char present[32][64];
+        int npresent = 0;
+        if (sqlite3_prepare_v2(db, "PRAGMA table_info(games)", -1, &pragma,
+                               NULL) == SQLITE_OK) {
+            while (sqlite3_step(pragma) == SQLITE_ROW && npresent < 32) {
+                const unsigned char *cn = sqlite3_column_text(pragma, 1);
+                if (cn) snprintf(present[npresent++], 64, "%s", cn);
+            }
+            sqlite3_finalize(pragma);
+        }
+        static const char *wanted[] = {
+            "id", "name", "slug", "runner", "platform", "year", "favorite",
+            "installed", "playtime", "lastplayed", "configpath", "directory",
+        };
+        for (size_t i = 0; i < sizeof wanted / sizeof *wanted; i++) {
+            int found = 0;
+            for (int j = 0; j < npresent; j++)
+                if (!strcmp(present[j], wanted[i])) found = 1;
+            char piece[96];
+            snprintf(piece, sizeof piece, "%s%s", i ? ", " : "",
+                     found ? wanted[i] : "NULL");
+            strncat(cols, piece, sizeof cols - strlen(cols) - 1);
+        }
+    }
+    char sql[4096];
+    snprintf(sql, sizeof sql,
+             "SELECT %s,"
+             " (SELECT group_concat(cat.name, ',') FROM categories cat"
+             "   JOIN games_categories gc ON gc.category_id = cat.id"
+             "   WHERE gc.game_id = games.id)"
+             " FROM games ORDER BY name COLLATE NOCASE", cols);
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
-        /* older schema: no categories join */
-        sql = "SELECT id, name, slug, runner, platform, year, favorite,"
-              " installed, playtime, lastplayed, configpath, directory,"
-              " NULL FROM games ORDER BY name COLLATE NOCASE";
+        /* no categories tables: retry without the join */
+        snprintf(sql, sizeof sql,
+                 "SELECT %s, NULL FROM games ORDER BY name COLLATE NOCASE",
+                 cols);
         if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
             fprintf(stderr, "divan: pga.db query failed: %s\n",
                     sqlite3_errmsg(db));
@@ -271,6 +299,8 @@ static void lutris_set_favorite(const Config *c, Game *g) {
     char *dbpath = path_join(c->lutris_data, "pga.db");
     sqlite3 *db = NULL;
     if (sqlite3_open(dbpath, &db) == SQLITE_OK) {
+        /* older schemas have no favorite column; UPDATE then no-ops
+         * via error, which is fine */
         char sql[128];
         snprintf(sql, sizeof sql,
                  "UPDATE games SET favorite=%d WHERE id=%ld",
