@@ -1580,7 +1580,8 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
     int cols = (W - 2 * margin + gap) / (tile_w + gap);
     if (cols < 1) cols = 1;
     int grid_y = header_h;
-    int grid_h = H - header_h - footer_h - (int)(120 * scale);
+    int bottom_h = footer_h + (int)(150 * scale);
+    int grid_h = H - header_h - bottom_h;
     int row_h = tile_h + label_h + gap;
 
     /* scroll to keep focus visible */
@@ -1600,6 +1601,10 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
         draw_text(&font_title, "Nothing here yet", margin, grid_y + 40, COL_MUTED);
     }
 
+    {
+        SDL_Rect grid_clip = {0, grid_y, W, grid_h};
+        SDL_RenderSetClipRect(ren, &grid_clip);
+    }
     for (int i = 0; i < ui->nview; i++) {
         int col = i % cols, row = i / cols;
         int tx = margin + col * (tile_w + gap);
@@ -1645,10 +1650,16 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
         }
     }
 
+    SDL_RenderSetClipRect(ren, NULL);
+
+    /* opaque bottom band so meta/status/hints never sit on coverart */
+    fill_rect(0, H - bottom_h, W, bottom_h, COL_BG);
+    fill_rect(0, H - bottom_h, W, 1, COL_PANEL);
+
     /* focused game meta */
     if (ui->nview > 0) {
         Game *g = &games[ui->view[ui->focus]];
-        int meta_y = H - footer_h - (int)(104 * scale);
+        int meta_y = H - bottom_h + (int)(14 * scale);
         draw_text(&font_title, g->name, margin, meta_y, COL_TEXT);
         char meta[512] = "";
         if (g->platform && *g->platform && !g->is_radio) {
@@ -1699,7 +1710,7 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
         SDL_RenderSetClipRect(ren, NULL);
     } else if (radio_status[0]) {
         draw_text(&font_hint, radio_status, margin,
-                  H - footer_h - (int)(36 * scale), COL_MUTED);
+                  H - footer_h - (int)(34 * scale), COL_ACCENT);
     }
 
     /* footer hints */
