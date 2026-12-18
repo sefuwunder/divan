@@ -1032,7 +1032,8 @@ static int yaml_linux_runner(const Config *c, const Game *g,
     return *exe && **exe;
 }
 
-static void launch_game(const Config *c, SDL_Window *win, Game *g) {
+static void launch_game(const Config *c, SDL_Window *win,
+                        SDL_GameController **pad, Game *g) {
     char *argv[64];
     int argc = 0;
     char *exe = NULL, *args = NULL, *workdir = NULL;
@@ -1055,6 +1056,13 @@ static void launch_game(const Config *c, SDL_Window *win, Game *g) {
     }
     argv[argc] = NULL;
     fprintf(stderr, "divan: launching %s\n", g->name);
+    /* Drop input queued up to the launch press, then hide. While the
+     * game runs we block in waitpid and SDL does not poll, so every
+     * pad/key press during play -- including the combo used to exit
+     * RetroArch -- queues in the kernel/SDL. Without flushing on
+     * return, divan replays that burst: Start quits divan, B goes
+     * back, A relaunches the game. That was the unclean exit. */
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
     SDL_HideWindow(win);
     pid_t pid = fork();
     if (pid == 0) {
@@ -1065,10 +1073,43 @@ static void launch_game(const Config *c, SDL_Window *win, Game *g) {
     }
     if (pid > 0) {
         int status;
-        while (waitpid(pid, &status, 0) < 0) {}
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        if (WIFEXITED(status))
+            fprintf(stderr, "divan: %s exited (%d)\n", g->name,
+                    WEXITSTATUS(status));
+        else if (WIFSIGNALED(status))
+            fprintf(stderr, "divan: %s killed by signal %d\n", g->name,
+                    WTERMSIG(status));
     }
+    /* Let the game window finish tearing down, discard everything
+     * that queued while it ran, then take the screen back. */
+    {
+        struct timespec ts = {0, 150000000};
+        nanosleep(&ts, NULL);
+    }
+    SDL_PumpEvents();
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
     SDL_ShowWindow(win);
+    if (c->fullscreen)
+        SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);
     SDL_RaiseWindow(win);
+    SDL_SetWindowInputFocus(win);
+    /* The game may have grabbed the pad; SDL can report it removed
+     * while we were blocked. Reopen whatever controller is present
+     * so the pad works on return instead of divan looking hung. */
+    if (*pad && !SDL_GameControllerGetAttached(*pad)) {
+        SDL_GameControllerClose(*pad);
+        *pad = NULL;
+    }
+    if (!*pad) {
+        SDL_PumpEvents();
+        for (int i = 0; i < SDL_NumJoysticks(); i++)
+            if (SDL_IsGameController(i)) {
+                *pad = SDL_GameControllerOpen(i);
+                if (*pad) break;
+            }
+    }
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
     free(exe); free(args); free(workdir);
 }
 
@@ -2315,7 +2356,7 @@ int main(int argc, char **argv) {
                                 else radio_play(&cfg, gi);
                             } else {
                                 /* radio keeps playing into the game */
-                                launch_game(&cfg, win, &games[gi]);
+                                launch_game(&cfg, win, &pad, &games[gi]);
                             }
                         }
                     }
@@ -2364,7 +2405,7 @@ int main(int argc, char **argv) {
                                 else radio_play(&cfg, gi);
                             } else {
                                 /* radio keeps playing into the game */
-                                launch_game(&cfg, win, &games[gi]);
+                                launch_game(&cfg, win, &pad, &games[gi]);
                             }
                         }
                     } else if (k == SDLK_SPACE && !ui.searching) {
