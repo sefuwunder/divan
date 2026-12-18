@@ -11,7 +11,10 @@
  * LB/RB (or Tab) switch category, X favorite, Y search, Start quit.
  * Keyboard arrows + Enter/Esc mirror the pad.
  *
- * Radio: import an .m3u playlist (setup screen, radio_playlist= in
+ * Radio: one rail entry; genres live in a sidebar inside the Radio
+ * section (Left from the first column focuses it, Up/Down picks a
+ * genre, Right/A returns to the grid). Import an .m3u playlist
+ * (setup screen, radio_playlist= in
  * config, or --radio FILE; otherwise ~/.config/divan/radio.m3u,
  * ~/gaming-radio.m3u, ~/Music/gaming-radio.m3u, ~/radio.m3u are
  * tried). Stations appear under Radio + per-group rail entries with
@@ -1434,8 +1437,34 @@ typedef struct {
     char search[64];
     int searching;        /* OSK open */
     int osk_x, osk_y;
+    int radio_group;      /* 0 = all stations, else genre index + 1 */
+    int sidebar_focus;    /* genre sidebar has input (Radio only) */
     int quit;
 } UI;
+
+/* radio genres in playlist order */
+static char **radio_genres = NULL;
+static int nradio_genres = 0;
+static void build_radio_genres(void) {
+    for (int i = 0; i < nradio_genres; i++) free(radio_genres[i]);
+    free(radio_genres);
+    radio_genres = NULL;
+    nradio_genres = 0;
+    for (int i = 0; i < ngames; i++) {
+        if (!games[i].is_radio) continue;
+        int seen = 0;
+        for (int j = 0; j < nradio_genres; j++)
+            if (!strcmp(radio_genres[j], games[i].radio_group)) seen = 1;
+        if (!seen) {
+            radio_genres = realloc(radio_genres,
+                                   (nradio_genres + 1) * sizeof(char *));
+            radio_genres[nradio_genres++] = xstrdup(games[i].radio_group);
+        }
+    }
+}
+static int in_radio(UI *ui) {
+    return nrail && !strcmp(rail[ui->cat], "Radio");
+}
 
 static int game_in_category(Game *g, const char *cat) {
     if (!strcmp(cat, "All Games")) return !g->is_retroarch && !g->is_radio;
@@ -1444,7 +1473,7 @@ static int game_in_category(Game *g, const char *cat) {
     if (!strcmp(cat, "Favorites")) return g->favorite;
     if (!strcmp(cat, "RetroArch")) return g->is_retroarch;
     if (!strcmp(cat, "Radio")) return g->is_radio;
-    if (g->is_radio && strncmp(cat, "Radio: ", 7) != 0) return 0;
+    if (g->is_radio) return 0;
     if (g->categories) {
         /* comma list membership */
         size_t cl = strlen(cat);
@@ -1477,6 +1506,10 @@ static void rebuild_view(UI *ui) {
         Game *g = &games[i];
         if (!g->installed && !g->is_retroarch && !g->is_radio) continue;
         if (!game_in_category(g, cat)) continue;
+        if (!strcmp(cat, "Radio") && ui->radio_group > 0 &&
+            ui->radio_group - 1 < nradio_genres &&
+            strcmp(g->radio_group, radio_genres[ui->radio_group - 1]))
+            continue;
         if (ui->search[0] && !ci_contains(g->name, ui->search)) continue;
         if (ui->nview == ui->view_cap) {
             ui->view_cap = ui->view_cap ? ui->view_cap * 2 : 256;
@@ -1486,7 +1519,7 @@ static void rebuild_view(UI *ui) {
     }
     if (!strcmp(cat, "Recent") || !strcmp(cat, "RetroArch"))
         qsort(ui->view, ui->nview, sizeof(int), cmp_recent);
-    else if (strcmp(cat, "Radio") && strncmp(cat, "Radio: ", 7))
+    else if (strcmp(cat, "Radio"))
         qsort(ui->view, ui->nview, sizeof(int), cmp_name);
     if (ui->focus >= ui->nview) ui->focus = ui->nview ? ui->nview - 1 : 0;
     if (ui->focus < 0) ui->focus = 0;
@@ -1497,21 +1530,8 @@ static void build_rail(void) {
     rail_add("Favorites");
     rail_add("RetroArch");
     rail_add("All Games");
-    {
-        int have_radio = 0;
-        for (int i = 0; i < ngames; i++)
-            if (games[i].is_radio) have_radio = 1;
-        if (have_radio) {
-            rail_add("Radio");
-            for (int i = 0; i < ngames; i++) {
-                if (!games[i].is_radio) continue;
-                char cat[512];
-                snprintf(cat, sizeof cat, "Radio: %s",
-                         games[i].radio_group);
-                rail_add(cat);
-            }
-        }
-    }
+    build_radio_genres();
+    if (nradio_genres) rail_add("Radio");
     /* lutris categories, then platforms with >= 3 games */
     for (int i = 0; i < ngames; i++) {
         if (!games[i].categories || games[i].is_retroarch ||
@@ -1572,12 +1592,14 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
                   COL_TEXT);
     }
 
-    /* grid geometry */
+    /* grid geometry (Radio reserves a genre sidebar on the left) */
     int tile_w = (int)(cfg->tile_w * scale);
     int tile_h = tile_w * 4 / 3;
     int gap = (int)(28 * scale);
     int label_h = (int)(30 * scale);
-    int cols = (W - 2 * margin + gap) / (tile_w + gap);
+    int sidebar_w = in_radio(ui) ? (int)(300 * scale) : 0;
+    int grid_x = margin + sidebar_w;
+    int cols = (W - grid_x - margin + gap) / (tile_w + gap);
     if (cols < 1) cols = 1;
     int grid_y = header_h;
     int bottom_h = footer_h + (int)(150 * scale);
@@ -1598,16 +1620,45 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
     if (ui->focus_anim > 0.99f) ui->focus_anim = 1.0f;
 
     if (ui->nview == 0) {
-        draw_text(&font_title, "Nothing here yet", margin, grid_y + 40, COL_MUTED);
+        draw_text(&font_title, "Nothing here yet", grid_x, grid_y + 40,
+                  COL_MUTED);
+    }
+
+    /* genre sidebar */
+    if (sidebar_w) {
+        int sx = margin, sy = grid_y;
+        fill_rect(sx - (int)(16 * scale), sy, sidebar_w - (int)(24 * scale),
+                  grid_h, COL_PANEL);
+        int row = (int)(46 * scale);
+        for (int i = 0; i <= nradio_genres; i++) {
+            const char *name = i == 0 ? "All Stations"
+                                      : radio_genres[i - 1];
+            int ry = sy + (int)(18 * scale) + i * row;
+            if (ry + row > grid_y + grid_h) break;
+            int selected = ui->radio_group == i;
+            if (selected)
+                fill_rect(sx - (int)(16 * scale), ry - (int)(6 * scale), 4,
+                          row - (int)(8 * scale), COL_ACCENT);
+            if (selected && ui->sidebar_focus)
+                stroke_rect(sx - (int)(8 * scale), ry - (int)(8 * scale),
+                            sidebar_w - (int)(40 * scale),
+                            row - (int)(4 * scale), COL_ACCENT, 2);
+            SDL_Rect clip = {sx, ry, sidebar_w - (int)(48 * scale), row};
+            SDL_RenderSetClipRect(ren, &clip);
+            draw_text(&font_tab, name, sx + (int)(12 * scale), ry,
+                      selected ? COL_TEXT : COL_MUTED);
+            SDL_RenderSetClipRect(ren, NULL);
+        }
     }
 
     {
-        SDL_Rect grid_clip = {0, grid_y, W, grid_h};
+        SDL_Rect grid_clip = {grid_x - gap, grid_y, W - grid_x + gap,
+                              grid_h};
         SDL_RenderSetClipRect(ren, &grid_clip);
     }
     for (int i = 0; i < ui->nview; i++) {
         int col = i % cols, row = i / cols;
-        int tx = margin + col * (tile_w + gap);
+        int tx = grid_x + col * (tile_w + gap);
         int ty = grid_y + row * row_h - (int)ui->scroll;
         if (ty + tile_h + label_h < grid_y || ty > grid_y + grid_h) continue;
         Game *g = &games[ui->view[i]];
@@ -1636,8 +1687,9 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
         } else {
             draw_placeholder(g, r);
         }
-        if (focused) stroke_rect(r.x - 3, r.y - 3, r.w + 6, r.h + 6,
-                                 COL_ACCENT, 3);
+        if (focused)
+            stroke_rect(r.x - 3, r.y - 3, r.w + 6, r.h + 6,
+                        ui->sidebar_focus ? COL_MUTED : COL_ACCENT, 3);
         if (g->favorite)
             fill_rect(tx + tile_w - 18, ty + 8, 10, 10, COL_ACCENT);
         /* label, clipped to tile width */
@@ -1646,7 +1698,9 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
             SDL_RenderSetClipRect(ren, &clip);
             draw_text(&font_label, g->name, tx, ty + tile_h + 6,
                       focused ? COL_TEXT : COL_MUTED);
-            SDL_RenderSetClipRect(ren, NULL);
+            SDL_Rect grid_clip = {grid_x - gap, grid_y,
+                                  W - grid_x + gap, grid_h};
+            SDL_RenderSetClipRect(ren, &grid_clip);
         }
     }
 
@@ -1716,13 +1770,12 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
     /* footer hints */
     {
         const char *cat = nrail ? rail[ui->cat] : "";
-        int radio_view = !strcmp(cat, "Radio") ||
-                         !strncmp(cat, "Radio: ", 7);
+        int radio_view = !strcmp(cat, "Radio");
         draw_text(&font_hint,
                   radio_view || radio_idx >= 0
                       ? "A Play/Pause    B Stop/Back    LT/RT Volume    "
-                        "LB/RB Category    X Favorite    Y Search    "
-                        "Start Quit"
+                        "Left Genres    LB/RB Category    X Favorite    "
+                        "Y Search    Start Quit"
                       : "A Play    B Back    LB/RB Category    "
                         "X Favorite    Y Search    Start Quit",
                   margin, H - footer_h + (int)(16 * scale), COL_MUTED);
@@ -1770,6 +1823,25 @@ static void ui_move(UI *ui, int dx, int dy, int cols) {
         if (ui->osk_y >= OSK_ROWS_N) ui->osk_y = 0;
         return;
     }
+    if (in_radio(ui) && ui->sidebar_focus) {
+        if (dx > 0) {
+            ui->sidebar_focus = 0;
+            return;
+        }
+        if (dy) {
+            int n = nradio_genres + 1;
+            ui->radio_group = (ui->radio_group + dy + n) % n;
+            ui->focus = 0;
+            ui->scroll = 0;
+            rebuild_view(ui);
+        }
+        return;
+    }
+    if (in_radio(ui) && dx < 0 && ui->nview &&
+        ui->focus % cols == 0) {
+        ui->sidebar_focus = 1;
+        return;
+    }
     if (ui->nview == 0) return;
     int f = ui->focus + dx + dy * cols;
     if (dx && (f / cols) != (ui->focus / cols)) return; /* no row wrap */
@@ -1783,6 +1855,7 @@ static void ui_move(UI *ui, int dx, int dy, int cols) {
 
 static void ui_category(UI *ui, int dir) {
     ui->cat = (ui->cat + dir + nrail) % nrail;
+    ui->sidebar_focus = 0;
     ui->focus = 0;
     ui->scroll = 0;
     ui->focus_anim = 0;
@@ -2338,7 +2411,9 @@ int main(int argc, char **argv) {
         float scale = H / 1080.0f;
         if (scale < 0.5f) scale = 0.5f;
         int tile_w = (int)(cfg.tile_w * scale);
-        int cols = (W - 2 * (int)(64 * scale) + (int)(28 * scale)) /
+        int sidebar_w = in_radio(&ui) ? (int)(300 * scale) : 0;
+        int cols = (W - 2 * (int)(64 * scale) - sidebar_w +
+                    (int)(28 * scale)) /
                    (tile_w + (int)(28 * scale));
         if (cols < 1) cols = 1;
 
@@ -2401,6 +2476,7 @@ int main(int argc, char **argv) {
                         }
                     } else if (b == SDL_CONTROLLER_BUTTON_B) {
                         if (ui.searching) ui.searching = 0;
+                        else if (ui.sidebar_focus) ui.sidebar_focus = 0;
                         else if (radio_idx >= 0) {
                             radio_stop();
                             snprintf(radio_status, sizeof radio_status,
@@ -2410,7 +2486,8 @@ int main(int argc, char **argv) {
                             rebuild_view(&ui);
                         } else ui.quit = 1;
                     } else if (b == SDL_CONTROLLER_BUTTON_A) {
-                        if (ui.searching) {
+                        if (ui.sidebar_focus) ui.sidebar_focus = 0;
+                        else if (ui.searching) {
                             char ch = OSK_ROWS[ui.osk_y][ui.osk_x];
                             size_t n = strlen(ui.search);
                             if (ch && n + 1 < sizeof ui.search) {
@@ -2461,6 +2538,7 @@ int main(int argc, char **argv) {
                     else if (k == SDLK_q && !ui.searching) ui.quit = 1;
                     else if (k == SDLK_ESCAPE) {
                         if (ui.searching) ui.searching = 0;
+                        else if (ui.sidebar_focus) ui.sidebar_focus = 0;
                         else if (radio_idx >= 0) {
                             radio_stop();
                             snprintf(radio_status, sizeof radio_status,
@@ -2468,7 +2546,8 @@ int main(int argc, char **argv) {
                         } else if (ui.search[0]) { ui.search[0] = 0; rebuild_view(&ui); }
                         else ui.quit = 1;
                     } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
-                        if (!ui.searching && ui.nview) {
+                        if (ui.sidebar_focus) ui.sidebar_focus = 0;
+                        else if (!ui.searching && ui.nview) {
                             int gi = ui.view[ui.focus];
                             if (games[gi].is_radio) {
                                 if (gi == radio_idx) radio_toggle_pause();

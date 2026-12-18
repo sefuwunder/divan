@@ -20,8 +20,8 @@ in a 64-texture LRU cache.
   same-named Lutris game when one exists (pairs well with
   [lutris-retroarch-history](https://github.com/sefuwunder/lutris-retroarch-history)).
 - Focused game shows platform, year, runner, and hours played.
-- **Radio** rail entries (one per playlist group) come from an imported
-  .m3u playlist — see below.
+- **Radio** rail entry from an imported .m3u playlist, with playlist
+  groups as a genre sidebar inside the section — see below.
 
 ## Launching
 
@@ -37,8 +37,9 @@ Import any .m3u playlist: set it on the setup screen (Back / F1 /
 `--setup`), as `radio_playlist=` in config, or with `--radio FILE`.
 With none set, divan tries `~/.config/divan/radio.m3u`,
 `~/gaming-radio.m3u`, `~/Music/gaming-radio.m3u`, `~/radio.m3u`.
-`group-title` attributes become rail entries (`Radio: Jazz`, …) in
-playlist order. Each station gets generated tile graphics —
+`group-title` attributes become genres in a sidebar inside the Radio
+section (Left from the first column focuses it, Up/Down picks a
+genre, Right/A returns to the grid), in playlist order. Each station gets generated tile graphics —
 deterministic gradient, equalizer bars, initials, group band — or a
 `tvg-logo` image when the playlist names one. Local logo files load
 directly; http(s) logos are fetched with **curl** in the background
