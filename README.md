@@ -114,3 +114,15 @@ Paths also honour `XDG_DATA_HOME` / `XDG_CONFIG_HOME`, and
 `--lutris-data`, `--lutris-config`, `--retroarch-dir`, `--radio` flags.
 `--dump` prints the library it found; `--screenshot file.bmp` renders
 one frame (used for the preview below).
+
+## Sky background
+
+An animated sky sits behind the grid: twinkling stars with slow
+drift and occasional shooting stars, sky colours that follow the
+local time of day (dawn/day/dusk/night), and live weather
+conditions — clouds by cover, rain, snow, fog, thunder flashes —
+from Open-Meteo (keyless, fetched with curl, cached 30 min;
+location from `weather_lat`/`weather_lon` in config or one
+IP-geolocation lookup). Toggle each in the setup screen (Back/F1)
+or in `~/.config/divan/config.ini`: `stars=`, `sky_realtime=`,
+`weather=`.

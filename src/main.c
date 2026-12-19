@@ -114,6 +114,10 @@ typedef struct {
     char *mpv_bin;        /* mpv */
     int radio_logos;      /* fetch tvg-logo URLs with curl */
     int stars;            /* animated night-sky background */
+    int sky_realtime;     /* sky colour follows local time of day */
+    int weather;          /* sky conditions follow live weather */
+    char *weather_lat;    /* optional; else IP geolocation */
+    char *weather_lon;
     int fullscreen;
     int tile_w;           /* cover tile width px at 1080p scale */
 } Config;
@@ -138,6 +142,10 @@ static void config_defaults(Config *c) {
     c->mpv_bin = xstrdup("mpv");
     c->radio_logos = 1;
     c->stars = 1;
+    c->sky_realtime = 1;
+    c->weather = 1;
+    c->weather_lat = NULL;
+    c->weather_lon = NULL;
     c->fullscreen = 1;
     c->tile_w = 220;
 }
@@ -180,6 +188,15 @@ static void config_load(Config *c) {
         }
         if (!strcmp(key, "radio_logos")) c->radio_logos = atoi(val);
         else if (!strcmp(key, "stars")) c->stars = atoi(val);
+        else if (!strcmp(key, "sky_realtime")) c->sky_realtime = atoi(val);
+        else if (!strcmp(key, "weather")) c->weather = atoi(val);
+        else if (!strcmp(key, "weather_lat")) {
+            free(c->weather_lat);
+            c->weather_lat = xstrdup(val);
+        } else if (!strcmp(key, "weather_lon")) {
+            free(c->weather_lon);
+            c->weather_lon = xstrdup(val);
+        }
         if (!strcmp(key, "fullscreen")) c->fullscreen = atoi(val);
         if (!strcmp(key, "tile_w")) c->tile_w = atoi(val);
     }
@@ -1567,11 +1584,163 @@ static const char *OSK_ROWS[] = {
 #define OSK_COLS 10
 #define OSK_ROWS_N 4
 
+/* ---- sky: time-of-day gradient, stars, live weather conditions ----
+ * Weather comes from Open-Meteo (keyless) fetched with curl in the
+ * background, cached at ~/.cache/divan/weather.json, refreshed every
+ * 30 min. Location: weather_lat/weather_lon in config, else one
+ * IP-geolocation lookup (ip-api.com) cached alongside. Offline or
+ * disabled weather simply means a clear sky. */
+static int wx_code = -1;      /* WMO weather code, -1 unknown */
+static int wx_cloud = 0;      /* cloud cover % */
+static double wx_next_fetch = 0;
+
+static double now_sec(void) { return SDL_GetTicks() / 1000.0; }
+
+static void weather_cache_path(char *out, size_t n) {
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && *xdg) snprintf(out, n, "%s/divan/weather.json", xdg);
+    else snprintf(out, n, "%s/.cache/divan/weather.json", home_dir());
+}
+
+static double json_num(const char *js, const char *key, double dflt) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\":", key);
+    const char *p = strstr(js, pat);
+    if (!p) return dflt;
+    return strtod(p + strlen(pat), NULL);
+}
+
+static void weather_read_cache(void) {
+    char path[1100];
+    weather_cache_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char js[8192];
+    size_t n = fread(js, 1, sizeof js - 1, f);
+    fclose(f);
+    js[n] = 0;
+    const char *cur = strstr(js, "\"current\":");
+    if (!cur) return;
+    wx_code = (int)json_num(cur, "weather_code", -1);
+    wx_cloud = (int)json_num(cur, "cloud_cover", 0);
+}
+
+static void weather_fetch(const Config *cfg) {
+    char path[1100], dir[1000], cmd[2600];
+    weather_cache_path(path, sizeof path);
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = 0;
+    /* one shell line: resolve coords (config or cached IP lookup),
+     * then fetch Open-Meteo current conditions into the cache */
+    snprintf(cmd, sizeof cmd,
+             "mkdir -p '%s'; "
+             "lat='%s'; lon='%s'; "
+             "if [ -z \"$lat\" ]; then "
+             "  if [ ! -s '%s/geo.json' ]; then "
+             "    curl -s --max-time 10 'http://ip-api.com/json/?fields=lat,lon' "
+             "      -o '%s/geo.json.part' && mv '%s/geo.json.part' '%s/geo.json'; "
+             "  fi; "
+             "  lat=$(sed -n 's/.*\"lat\":\\([0-9.-]*\\).*/\\1/p' '%s/geo.json'); "
+             "  lon=$(sed -n 's/.*\"lon\":\\([0-9.-]*\\).*/\\1/p' '%s/geo.json'); "
+             "fi; "
+             "[ -n \"$lat\" ] && [ -n \"$lon\" ] && "
+             "curl -s --max-time 15 "
+             "'https://api.open-meteo.com/v1/forecast?latitude='\"$lat\""
+             "'&longitude='\"$lon\""
+             "'&current=weather_code,cloud_cover,precipitation' "
+             "-o '%s.part' && grep -q weather_code '%s.part' && "
+             "mv '%s.part' '%s'",
+             dir,
+             cfg->weather_lat ? cfg->weather_lat : "",
+             cfg->weather_lon ? cfg->weather_lon : "",
+             dir, dir, dir, dir, dir, dir, path, path, path, path);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+        }
+        execlp("sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    /* reaped by the SIGCHLD-ignoring wait in radio_poll / launch */
+}
+
+static void weather_poll(const Config *cfg) {
+    if (!cfg->weather) return;
+    double t = now_sec();
+    if (t < wx_next_fetch) return;
+    wx_next_fetch = t + 30 * 60;
+    weather_read_cache();
+    weather_fetch(cfg);
+    /* pick up the fresh cache shortly after the fetch lands */
+    wx_next_fetch = t + 20;
+    static int primed = 0;
+    if (primed) wx_next_fetch = t + 30 * 60;
+    primed = 1;
+}
+
+/* sky gradient keyframes by local hour: top, horizon */
+typedef struct { double hour; SDL_Color top, hor; } SkyKey;
+static const SkyKey SKY_KEYS[] = {
+    {0.0,  {8, 10, 22, 255},    {18, 20, 36, 255}},   /* night */
+    {5.0,  {10, 12, 28, 255},   {30, 30, 52, 255}},   /* pre-dawn */
+    {6.5,  {38, 44, 78, 255},   {196, 118, 84, 255}}, /* sunrise */
+    {8.0,  {36, 70, 116, 255},  {120, 150, 178, 255}},
+    {13.0, {30, 76, 130, 255},  {110, 152, 190, 255}},/* day */
+    {17.0, {34, 66, 112, 255},  {128, 140, 168, 255}},
+    {18.75,{40, 42, 80, 255},   {206, 110, 76, 255}}, /* sunset */
+    {20.0, {16, 18, 42, 255},   {62, 52, 84, 255}},   /* dusk */
+    {22.0, {8, 10, 22, 255},    {18, 20, 36, 255}},
+    {24.0, {8, 10, 22, 255},    {18, 20, 36, 255}},
+};
+
+static SDL_Color lerp_color(SDL_Color a, SDL_Color b, double k) {
+    SDL_Color c = {(Uint8)(a.r + (b.r - a.r) * k),
+                   (Uint8)(a.g + (b.g - a.g) * k),
+                   (Uint8)(a.b + (b.b - a.b) * k), 255};
+    return c;
+}
+
+/* darkness 0 (day) .. 1 (night) drives star visibility */
+static double sky_darkness = 1.0;
+
+static void draw_sky(const Config *cfg, int W, int H) {
+    double hour = 0.0; /* midnight = plain night when realtime off */
+    if (cfg->sky_realtime) {
+        time_t tt = time(NULL);
+        struct tm tmv;
+        localtime_r(&tt, &tmv);
+        hour = tmv.tm_hour + tmv.tm_min / 60.0 + tmv.tm_sec / 3600.0;
+    }
+    int i = 0;
+    while (i < (int)(sizeof SKY_KEYS / sizeof *SKY_KEYS) - 2 &&
+           hour > SKY_KEYS[i + 1].hour)
+        i++;
+    double span = SKY_KEYS[i + 1].hour - SKY_KEYS[i].hour;
+    double k = span > 0 ? (hour - SKY_KEYS[i].hour) / span : 0;
+    SDL_Color top = lerp_color(SKY_KEYS[i].top, SKY_KEYS[i + 1].top, k);
+    SDL_Color hor = lerp_color(SKY_KEYS[i].hor, SKY_KEYS[i + 1].hor, k);
+    int bands = 48;
+    for (int b = 0; b < bands; b++) {
+        SDL_Color c = lerp_color(top, hor, (double)b / (bands - 1));
+        fill_rect(0, H * b / bands, W, H / bands + 1, c);
+    }
+    double lum = (top.r + top.g + top.b) / 3.0;
+    sky_darkness = 1.0 - (lum - 13.0) / 70.0;
+    if (sky_darkness < 0) sky_darkness = 0;
+    if (sky_darkness > 1) sky_darkness = 1;
+}
+
 /* deterministic night sky: hashed star positions, slow drift,
- * sine twinkle, an occasional shooting star. Drawn over the bg,
- * under everything else; opaque panels cover it where they sit. */
+ * sine twinkle, an occasional shooting star. */
 static void draw_stars(int W, int H) {
-    double t = SDL_GetTicks() / 1000.0;
+    double vis = sky_darkness;
+    if (wx_code >= 0) vis *= 1.0 - wx_cloud / 100.0 * 0.92;
+    if (vis < 0.03) return;
+    double t = now_sec();
     int n = W * H / 9000;
     if (n > 420) n = 420;
     for (int i = 0; i < n; i++) {
@@ -1579,51 +1748,133 @@ static void draw_stars(int W, int H) {
         h ^= h >> 15;
         int x = (int)(h % (unsigned)W);
         int y = (int)((h >> 8) % (unsigned)H);
-        double depth = ((h >> 16) % 100) / 100.0; /* 0 far .. 1 near */
+        double depth = ((h >> 16) % 100) / 100.0;
         x = (x + (int)(t * (1.0 + depth * 3.0))) % W;
         double phase = ((h >> 20) % 628) / 100.0;
         double speed = 0.4 + ((h >> 24) % 100) / 60.0;
         double tw = 0.55 + 0.45 * sin(t * speed + phase);
-        double bright = (0.25 + 0.75 * depth) * tw;
-        /* warm-white to cool-white by hash */
+        double bright = (0.25 + 0.75 * depth) * tw * vis;
         int warm = (int)((h >> 28) & 1);
-        SDL_Color c = {
-            (Uint8)(COL_BG.r + bright * (warm ? 205 : 175)),
-            (Uint8)(COL_BG.g + bright * (warm ? 195 : 195)),
-            (Uint8)(COL_BG.b + bright * (warm ? 170 : 220)), 255};
+        SDL_Color c = {(Uint8)(30 + bright * (warm ? 205 : 175)),
+                       (Uint8)(30 + bright * 195),
+                       (Uint8)(40 + bright * (warm ? 170 : 220)), 255};
         int sz = depth > 0.85 ? 3 : depth > 0.55 ? 2 : 1;
         fill_rect(x, y, sz, sz, c);
-        if (depth > 0.92 && tw > 0.92) { /* sparkle cross */
+        if (depth > 0.92 && tw > 0.92 && vis > 0.6) {
             fill_rect(x - 3, y + 1, 3, 1, c);
             fill_rect(x + 3, y + 1, 3, 1, c);
             fill_rect(x + 1, y - 3, 1, 3, c);
             fill_rect(x + 1, y + 3, 1, 3, c);
         }
     }
-    /* shooting star: one every ~9s, 0.7s flight, hashed path */
     double cycle = fmod(t, 9.0);
     unsigned sh = (unsigned)(t / 9.0) * 2246822519u;
     sh ^= sh >> 13;
-    if (cycle < 0.7) {
-        double k = cycle / 0.7;
-        int sx = (int)((sh % 60) / 100.0 * W) + (int)(k * W * 0.35);
+    if (cycle < 0.7 && vis > 0.5) {
+        double kk = cycle / 0.7;
+        int sx = (int)((sh % 60) / 100.0 * W) + (int)(kk * W * 0.35);
         int sy = (int)(((sh >> 8) % 35) / 100.0 * H) +
-                 (int)(k * H * 0.16);
-        double fade = sin(k * 3.14159);
+                 (int)(kk * H * 0.16);
+        double fade = sin(kk * 3.14159) * vis;
         for (int j = 0; j < 26; j++) {
             double a = fade * (1.0 - j / 26.0);
-            SDL_Color c = {(Uint8)(COL_BG.r + a * 200),
-                           (Uint8)(COL_BG.g + a * 200),
-                           (Uint8)(COL_BG.b + a * 215), 255};
+            SDL_Color c = {(Uint8)(30 + a * 200), (Uint8)(30 + a * 200),
+                           (Uint8)(40 + a * 215), 255};
             fill_rect(sx - j * 3, sy - (int)(j * 1.4), 3, 2, c);
         }
     }
 }
 
+/* live conditions: clouds, rain, snow, fog, thunder flash */
+static void draw_weather(int W, int H) {
+    if (wx_code < 0) return;
+    double t = now_sec();
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    /* clouds by cover % */
+    int ncloud = wx_cloud * 14 / 100;
+    for (int i = 0; i < ncloud; i++) {
+        unsigned h = (unsigned)i * 2246822519u + 3266489917u;
+        h ^= h >> 13;
+        int cw = W / 5 + (int)(h % (W / 4));
+        int chh = cw / 5;
+        int cx = (int)(((h >> 8) % (W + cw)) +
+                       (int)(t * (4 + (h >> 20) % 7))) % (W + cw) - cw;
+        int cy = (int)((h >> 16) % (H / 3));
+        Uint8 a = (Uint8)(26 + wx_cloud / 2);
+        SDL_Color c = {200, 208, 224, a};
+        if (sky_darkness > 0.6) { c.r = 90; c.g = 98; c.b = 120; }
+        /* soft ellipse: stacked rows, alpha falls off at edges */
+        for (int e = 0; e < 9; e++) {
+            double v = (e - 4) / 4.0;
+            int ew = (int)(cw * sqrt(1.0 - v * v * 0.82));
+            int ex = cx + (cw - ew) / 2;
+            int ey = cy + e * chh / 4;
+            Uint8 ea = (Uint8)(c.a * (1.0 - v * v * 0.55));
+            SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, ea);
+            SDL_Rect r = {ex, ey, ew, chh / 4 + 1};
+            SDL_RenderFillRect(ren, &r);
+        }
+    }
+    int rain = (wx_code >= 51 && wx_code <= 67) ||
+               (wx_code >= 80 && wx_code <= 82) || wx_code >= 95;
+    int snow = (wx_code >= 71 && wx_code <= 77) ||
+               wx_code == 85 || wx_code == 86;
+    int fog = wx_code == 45 || wx_code == 48;
+    if (rain) {
+        int heavy = wx_code == 65 || wx_code == 82 || wx_code >= 95;
+        int n = heavy ? 260 : 140;
+        SDL_SetRenderDrawColor(ren, 170, 195, 230, 120);
+        for (int i = 0; i < n; i++) {
+            unsigned h = (unsigned)i * 2654435761u;
+            h ^= h >> 15;
+            int x = (int)((h % W) + (int)(t * 130)) % W;
+            int y = (int)(((h >> 8) % H) + (int)(t * 620)) % H;
+            SDL_RenderDrawLine(ren, x, y, x - 3, y + 16);
+        }
+    }
+    if (snow) {
+        int n = wx_code == 75 || wx_code == 86 ? 220 : 130;
+        SDL_SetRenderDrawColor(ren, 240, 244, 252, 200);
+        for (int i = 0; i < n; i++) {
+            unsigned h = (unsigned)i * 3266489917u;
+            h ^= h >> 13;
+            double sway = sin(t * (0.6 + ((h >> 20) % 10) / 12.0) +
+                              ((h >> 24) % 628) / 100.0) * 22;
+            int x = (int)(((h % W) + (int)sway) % W + W) % W;
+            int y = (int)(((h >> 8) % H) +
+                          (int)(t * (26 + (h >> 16) % 30))) % H;
+            int sz = 2 + (int)((h >> 28) % 3);
+            SDL_Rect r = {x, y, sz, sz};
+            SDL_RenderFillRect(ren, &r);
+        }
+    }
+    if (fog) {
+        for (int b = 0; b < 6; b++) {
+            int y = H * (2 + b) / 9 + (int)(sin(t * 0.11 + b) * 14);
+            SDL_SetRenderDrawColor(ren, 190, 198, 210, 34);
+            SDL_Rect r = {0, y, W, H / 9};
+            SDL_RenderFillRect(ren, &r);
+        }
+    }
+    if (wx_code >= 95) { /* thunder: brief double flash, rare */
+        double cyc = fmod(t, 11.0);
+        unsigned h = (unsigned)(t / 11.0) * 668265263u;
+        h ^= h >> 13;
+        if ((h % 3) == 0 && cyc < 0.22) {
+            double a = (cyc < 0.07 || (cyc > 0.12 && cyc < 0.19))
+                           ? 52 : 10;
+            SDL_SetRenderDrawColor(ren, 220, 228, 255, (Uint8)a);
+            SDL_Rect r = {0, 0, W, H};
+            SDL_RenderFillRect(ren, &r);
+        }
+    }
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+}
+
 static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
-    SDL_SetRenderDrawColor(ren, COL_BG.r, COL_BG.g, COL_BG.b, 255);
-    SDL_RenderClear(ren);
+    draw_sky(cfg, W, H);
     if (cfg->stars) draw_stars(W, H);
+    if (cfg->weather) draw_weather(W, H);
     float scale = H / 1080.0f;
     if (scale < 0.5f) scale = 0.5f;
     int margin = (int)(64 * scale);
@@ -1950,11 +2201,17 @@ static void config_save(const Config *c) {
             "radio_playlist=%s\n"
             "mpv_bin=%s\n"
             "fullscreen=%d\n"
-            "tile_w=%d\n",
+            "tile_w=%d\n"
+            "stars=%d\n"
+            "sky_realtime=%d\n"
+            "weather=%d\n",
             c->lutris_data, c->lutris_config, c->retroarch_dir,
             c->retroarch_bin, c->lutris_bin,
             c->radio_playlist ? c->radio_playlist : "", c->mpv_bin,
-            c->fullscreen, c->tile_w);
+            c->fullscreen, c->tile_w, c->stars, c->sky_realtime,
+            c->weather);
+    if (c->weather_lat) fprintf(f, "weather_lat=%s\n", c->weather_lat);
+    if (c->weather_lon) fprintf(f, "weather_lon=%s\n", c->weather_lon);
     fclose(f);
 }
 
@@ -2011,11 +2268,13 @@ typedef struct {
     const char *label;
     const char *hint;
     char **value;
+    int *toggle; /* kind 5 */
     int kind; /* 0 lutris data, 1 lutris config, 2 retroarch dir,
-                 3 binary, 4 optional file */
+                 3 binary, 4 optional file, 5 on/off toggle */
 } SetupField;
 
 static int field_status(const SetupField *f) {
+    if (f->kind == 5) return *f->toggle;
     struct stat st;
     char *probe = NULL;
     switch (f->kind) {
@@ -2049,23 +2308,32 @@ static const char *PATH_OSK_ROWS[] = {
 static int run_onboarding(Config *cfg, SDL_Window *win,
                           SDL_GameController **pad) {
     detect_paths(cfg);
+    weather_poll(cfg);
     SetupField fields[] = {
         {"Lutris data directory", "contains pga.db and coverart/",
-         &cfg->lutris_data, 0},
+         &cfg->lutris_data, NULL, 0},
         {"Lutris config directory", "contains games/*.yml",
-         &cfg->lutris_config, 1},
+         &cfg->lutris_config, NULL, 1},
         {"RetroArch directory", "contains playlists/content_history.lpl",
-         &cfg->retroarch_dir, 2},
+         &cfg->retroarch_dir, NULL, 2},
         {"RetroArch binary", "used to launch history entries",
-         &cfg->retroarch_bin, 3},
+         &cfg->retroarch_bin, NULL, 3},
         {"Lutris binary", "used for wine and other non-linux runners",
-         &cfg->lutris_bin, 3},
+         &cfg->lutris_bin, NULL, 3},
         {"Radio playlist (.m3u)",
          "internet radio stations; empty = auto-discover",
-         &cfg->radio_playlist, 4},
-        {"mpv binary", "radio playback backend", &cfg->mpv_bin, 3},
+         &cfg->radio_playlist, NULL, 4},
+        {"mpv binary", "radio playback backend", &cfg->mpv_bin, NULL, 3},
+        {"Night sky animation", "twinkling stars and shooting stars",
+         NULL, &cfg->stars, 5},
+        {"Sky follows time of day",
+         "dawn, day, dusk and night colours from the local clock",
+         NULL, &cfg->sky_realtime, 5},
+        {"Sky follows weather",
+         "live clouds, rain, snow and fog (Open-Meteo, IP location)",
+         NULL, &cfg->weather, 5},
     };
-    const int nfields = 7;
+    const int nfields = 10;
     int focus = 0, editing = 0, osk_x = 0, osk_y = 0, upper = 0;
     char buf[1024] = "";
     int frames = 0;
@@ -2137,7 +2405,11 @@ static int run_onboarding(Config *cfg, SDL_Window *win,
                     }
                 } else {
                     focus = (focus + dy + nfields) % nfields;
-                    if (act_a) {
+                    if (fields[focus].kind == 5 &&
+                        (act_a || dx)) {
+                        *fields[focus].toggle =
+                            !*fields[focus].toggle;
+                    } else if (act_a) {
                         snprintf(buf, sizeof buf, "%s",
                                  *fields[focus].value
                                      ? *fields[focus].value : "");
@@ -2156,8 +2428,9 @@ static int run_onboarding(Config *cfg, SDL_Window *win,
         }
 
         /* draw */
-        SDL_SetRenderDrawColor(ren, COL_BG.r, COL_BG.g, COL_BG.b, 255);
-        SDL_RenderClear(ren);
+        draw_sky(cfg, W, H);
+        if (cfg->stars) draw_stars(W, H);
+        if (cfg->weather) draw_weather(W, H);
         int y = (int)(72 * scale);
         draw_text(&font_title, "Welcome to divan", margin, y, COL_TEXT);
         y += (int)(64 * scale);
@@ -2166,7 +2439,7 @@ static int run_onboarding(Config *cfg, SDL_Window *win,
                   "Detected paths are pre-filled.",
                   margin, y, COL_MUTED);
         y += (int)(72 * scale);
-        int row_h = (int)(88 * scale);
+        int row_h = (int)(74 * scale);
         for (int i = 0; i < nfields; i++) {
             int ry = y + i * row_h;
             if (i == focus)
@@ -2175,6 +2448,13 @@ static int run_onboarding(Config *cfg, SDL_Window *win,
             draw_text(&font_tab, fields[i].label, margin, ry, COL_TEXT);
             draw_text(&font_hint, fields[i].hint, margin,
                       ry + (int)(36 * scale), COL_MUTED);
+            if (fields[i].kind == 5) {
+                const char *onoff = *fields[i].toggle ? "on" : "off";
+                draw_text(&font_meta, onoff, margin + (int)(520 * scale),
+                          ry, *fields[i].toggle ? COL_ACCENT
+                                                : COL_MUTED);
+                continue;
+            }
             const char *val = (editing && i == focus)
                                   ? buf
                                   : (*fields[i].value ? *fields[i].value
@@ -2218,8 +2498,8 @@ static int run_onboarding(Config *cfg, SDL_Window *win,
                       margin, foot_y, COL_MUTED);
         } else {
             draw_text(&font_hint,
-                      "D-pad Select    A Edit    Y Save & continue    "
-                      "B Skip for now",
+                      "D-pad Select    A Edit/Toggle    "
+                      "Y Save & continue    B Skip for now",
                       margin, foot_y, COL_MUTED);
         }
         SDL_RenderPresent(ren);
@@ -2319,6 +2599,7 @@ int main(int argc, char **argv) {
             struct timespec ts = {0, 200000000};
             nanosleep(&ts, NULL);
             radio_poll();
+        weather_poll(&cfg);
         logos_poll(&cfg);
             if (radio_title[0]) break;
         }
