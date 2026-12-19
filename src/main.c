@@ -1696,6 +1696,8 @@ typedef struct {
     int osk_x, osk_y;
     int radio_group;      /* 0 = all stations, else genre index + 1 */
     int sidebar_focus;    /* genre sidebar has input (Radio only) */
+    int ambient;          /* guide-button ambient screen on/off */
+    float ambient_anim;   /* 0..1 transition */
     int quit;
 } UI;
 
@@ -1855,6 +1857,33 @@ static const char *OSK_ROWS[] = {
  * disabled weather simply means a clear sky. */
 static int wx_code = -1;      /* WMO weather code, -1 unknown */
 static int wx_cloud = 0;      /* cloud cover % */
+static double wx_temp = -999;  /* degrees C */
+static const char *wx_condition(void) {
+    switch (wx_code) {
+    case 0: return "Clear sky";
+    case 1: return "Mainly clear";
+    case 2: return "Partly cloudy";
+    case 3: return "Overcast";
+    case 45: case 48: return "Fog";
+    case 51: case 53: case 55: return "Drizzle";
+    case 56: case 57: return "Freezing drizzle";
+    case 61: return "Light rain";
+    case 63: return "Rain";
+    case 65: return "Heavy rain";
+    case 66: case 67: return "Freezing rain";
+    case 71: return "Light snow";
+    case 73: return "Snow";
+    case 75: return "Heavy snow";
+    case 77: return "Snow grains";
+    case 80: return "Light showers";
+    case 81: return "Showers";
+    case 82: return "Violent showers";
+    case 85: case 86: return "Snow showers";
+    case 95: return "Thunderstorm";
+    case 96: case 99: return "Thunderstorm with hail";
+    default: return "";
+    }
+}
 static double wx_next_fetch = 0;
 
 static double now_sec(void) { return SDL_GetTicks() / 1000.0; }
@@ -1886,6 +1915,7 @@ static void weather_read_cache(void) {
     if (!cur) return;
     wx_code = (int)json_num(cur, "weather_code", -1);
     wx_cloud = (int)json_num(cur, "cloud_cover", 0);
+    wx_temp = json_num(cur, "temperature_2m", -999);
 }
 
 static void weather_fetch(const Config *cfg) {
@@ -1911,7 +1941,7 @@ static void weather_fetch(const Config *cfg) {
              "curl -s --max-time 15 "
              "'https://api.open-meteo.com/v1/forecast?latitude='\"$lat\""
              "'&longitude='\"$lon\""
-             "'&current=weather_code,cloud_cover,precipitation' "
+             "'&current=temperature_2m,weather_code,cloud_cover' "
              "-o '%s.part' && grep -q weather_code '%s.part' && "
              "mv '%s.part' '%s'",
              dir,
@@ -2132,6 +2162,150 @@ static void draw_weather(int W, int H) {
         }
     }
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+}
+
+
+/* ambient screen (Xbox guide button): clock, weather, random quote
+ * over the living sky. Quotes are public-domain lines, rotated
+ * every 45 seconds. */
+static const char *QUOTES[][2] = {
+    {"The unexamined life is not worth living.", "Socrates"},
+    {"We are what we repeatedly do. Excellence, then, is not an act, "
+     "but a habit.", "Aristotle"},
+    {"No man is an island entire of itself.", "John Donne"},
+    {"Whatever you are, be a good one.", "Abraham Lincoln"},
+    {"The best way to predict the future is to invent it.",
+     "Alan Kay"},
+    {"Simplicity is the ultimate sophistication.",
+     "Leonardo da Vinci"},
+    {"What we achieve inwardly will change outer reality.",
+     "Plutarch"},
+    {"He who has a why to live can bear almost any how.",
+     "Friedrich Nietzsche"},
+    {"The impediment to action advances action. What stands in the "
+     "way becomes the way.", "Marcus Aurelius"},
+    {"Knowing yourself is the beginning of all wisdom.",
+     "Aristotle"},
+    {"It is not the strongest of the species that survives, nor the "
+     "most intelligent, but the one most responsive to change.",
+     "Charles Darwin"},
+    {"A journey of a thousand miles begins with a single step.",
+     "Laozi"},
+    {"The only true wisdom is in knowing you know nothing.",
+     "Socrates"},
+    {"Time is a game played beautifully by children.",
+     "Heraclitus"},
+    {"Music is the shorthand of emotion.", "Leo Tolstoy"},
+    {"Where words fail, music speaks.",
+     "Hans Christian Andersen"},
+    {"The night is darkest just before the dawn.",
+     "Thomas Fuller"},
+    {"Stars, hide your fires; let not light see my black and deep "
+     "desires.", "William Shakespeare"},
+    {"We are all in the gutter, but some of us are looking at the "
+     "stars.", "Oscar Wilde"},
+    {"Two things are infinite: the universe and human stupidity.",
+     "Albert Einstein"},
+    {"Imagination is more important than knowledge.",
+     "Albert Einstein"},
+    {"The future depends on what you do today.",
+     "Mahatma Gandhi"},
+    {"Whether you think you can or you think you cannot, you are "
+     "right.", "Henry Ford"},
+    {"I have not failed. I have just found 10,000 ways that will "
+     "not work.", "Thomas Edison"},
+    {"The only way to do great work is to love what you do.",
+     "Steve Jobs"},
+    {"Play is the highest form of research.", "Albert Einstein"},
+    {"Games are the most elevated form of investigation.",
+     "Albert Einstein"},
+    {"To play is to yield oneself to a kind of magic.",
+     "Hugo Rahner"},
+    {"Man only plays when he is in the fullest sense of the word a "
+     "human being, and he is only fully a human being when he "
+     "plays.", "Friedrich Schiller"},
+    {"The opposite of play is not work. The opposite of play is "
+     "depression.", "Brian Sutton-Smith"},
+};
+#define NQUOTES (sizeof QUOTES / sizeof *QUOTES)
+
+static Font font_clock;
+
+static void draw_ambient(const Config *cfg, UI *ui, int W, int H) {
+    (void)cfg;
+    float a = ui->ambient_anim;
+    if (a <= 0.01f) return;
+    float scale = H / 1080.0f;
+    if (scale < 0.5f) scale = 0.5f;
+    /* dim the library behind */
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren, 6, 8, 16, (Uint8)(170 * a));
+    SDL_Rect full = {0, 0, W, H};
+    SDL_RenderFillRect(ren, &full);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+
+    int rise = (int)((1.0f - a) * 36 * scale);
+    time_t tt = time(NULL);
+    struct tm tmv;
+    localtime_r(&tt, &tmv);
+    char clock_s[16], date_s[64];
+    strftime(clock_s, sizeof clock_s, "%I:%M", &tmv);
+    if (clock_s[0] == '0') memmove(clock_s, clock_s + 1, strlen(clock_s));
+    strftime(date_s, sizeof date_s, "%A, %B %d", &tmv);
+    int cy = H / 2 - (int)(240 * scale) + rise;
+    int cw = text_width(&font_clock, clock_s);
+    draw_text(&font_clock, clock_s, (W - cw) / 2, cy, COL_TEXT);
+    int dw = text_width(&font_meta, date_s);
+    draw_text(&font_meta, date_s, (W - dw) / 2,
+              cy + (int)(190 * scale), COL_MUTED);
+
+    int wy = cy + (int)(260 * scale);
+    if (wx_code >= 0) {
+        char wx[160];
+        if (wx_temp > -900)
+            snprintf(wx, sizeof wx, "%s  |  %.0f C  |  cloud %d%%",
+                     wx_condition(), wx_temp, wx_cloud);
+        else
+            snprintf(wx, sizeof wx, "%s  |  cloud %d%%",
+                     wx_condition(), wx_cloud);
+        int ww = text_width(&font_tab, wx);
+        draw_text(&font_tab, wx, (W - ww) / 2, wy, COL_TEXT);
+    }
+
+    /* quote, rotated every 45 s, wrapped and centred */
+    unsigned qi = (unsigned)(tt / 45) % NQUOTES;
+    const char *q = QUOTES[qi][0];
+    int max_w = W * 3 / 5;
+    int qy = wy + (int)(110 * scale);
+    const char *p = q;
+    while (*p) {
+        char buf[512];
+        size_t n = 0;
+        const char *last_space = NULL;
+        size_t last_n = 0;
+        while (p[n] && n < sizeof buf - 1) {
+            buf[n] = p[n];
+            buf[n + 1] = 0;
+            if (p[n] == ' ') { last_space = p + n; last_n = n; }
+            if (text_width(&font_meta, buf) > max_w) break;
+            n++;
+        }
+        if (p[n] && last_space && last_n > 0) {
+            buf[last_n] = 0;
+            p = last_space + 1;
+        } else {
+            p += n;
+            while (*p == ' ') p++;
+        }
+        int lw = text_width(&font_meta, buf);
+        draw_text(&font_meta, buf, (W - lw) / 2, qy, COL_TEXT);
+        qy += (int)(40 * scale);
+    }
+    char attr[128];
+    snprintf(attr, sizeof attr, "- %s", QUOTES[qi][1]);
+    int aw = text_width(&font_hint, attr);
+    draw_text(&font_hint, attr, (W - aw) / 2, qy + (int)(8 * scale),
+              COL_ACCENT);
 }
 
 static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
@@ -2400,11 +2574,14 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
                   radio_view || radio_idx >= 0
                       ? "A Play/Pause    B Stop/Back    LT/RT Volume    "
                         "Left Genres    LB/RB Category    X Favorite    "
-                        "Y Search    Start Quit"
+                        "Y Search    Guide Ambient    Start Quit"
                       : "A Play    B Back    LB/RB Category    "
-                        "X Favorite    Y Search    Start Quit",
+                        "X Favorite    Y Search    Guide Ambient    "
+                        "Start Quit",
                   margin, H - footer_h + (int)(16 * scale), COL_MUTED);
     }
+
+    draw_ambient(cfg, ui, W, H);
 
     /* on-screen keyboard */
     if (ui->searching) {
@@ -2864,6 +3041,7 @@ int main(int argc, char **argv) {
     config_defaults(&cfg);
     config_load(&cfg);
     int smoke = 0, dump = 0, setup = 0, selftest_radio = 0;
+    int ambient_start = 0;
     const char *start_category = NULL;
     const char *screenshot = NULL;
     for (int i = 1; i < argc; i++) {
@@ -2872,6 +3050,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--smoke")) smoke = 3;
         else if (!strcmp(argv[i], "--dump")) dump = 1;
         else if (!strcmp(argv[i], "--setup")) setup = 1;
+        else if (!strcmp(argv[i], "--ambient")) ambient_start = 1;
         else if (!strcmp(argv[i], "--screenshot") && i + 1 < argc) {
             screenshot = argv[++i];
             g_screenshot = screenshot;
@@ -3016,7 +3195,7 @@ int main(int argc, char **argv) {
     }
     if (!font_load(&font_title, 40) || !font_load(&font_tab, 26) ||
         !font_load(&font_meta, 24) || !font_load(&font_label, 19) ||
-        !font_load(&font_hint, 20)) {
+        !font_load(&font_hint, 20) || !font_load(&font_clock, 150)) {
         fprintf(stderr, "divan: font atlas failed\n");
         return 1;
     }
@@ -3051,6 +3230,7 @@ int main(int argc, char **argv) {
 
     UI ui;
     memset(&ui, 0, sizeof ui);
+    if (ambient_start) { ui.ambient = 1; ui.ambient_anim = 1.0f; }
     ui.cat = 0;
     if (start_category)
         for (int i = 0; i < nrail; i++)
@@ -3094,7 +3274,14 @@ int main(int argc, char **argv) {
                     break;
                 case SDL_CONTROLLERBUTTONDOWN: {
                     Uint8 b = ev.cbutton.button;
-                    if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT) ui_move(&ui, -1, 0, cols);
+                    if (b == SDL_CONTROLLER_BUTTON_GUIDE)
+                        ui.ambient = !ui.ambient;
+                    else if (ui.ambient) {
+                        if (b == SDL_CONTROLLER_BUTTON_A ||
+                            b == SDL_CONTROLLER_BUTTON_B)
+                            ui.ambient = 0;
+                    }
+                    else if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT) ui_move(&ui, -1, 0, cols);
                     else if (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) ui_move(&ui, 1, 0, cols);
                     else if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) ui_move(&ui, 0, -1, cols);
                     else if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) ui_move(&ui, 0, 1, cols);
@@ -3170,7 +3357,13 @@ int main(int argc, char **argv) {
                 }
                 case SDL_KEYDOWN: {
                     SDL_Keycode k = ev.key.keysym.sym;
-                    if (k == SDLK_LEFT) ui_move(&ui, -1, 0, cols);
+                    if (k == SDLK_g && !ui.searching)
+                        ui.ambient = !ui.ambient;
+                    else if (ui.ambient) {
+                        if (k == SDLK_ESCAPE || k == SDLK_RETURN)
+                            ui.ambient = 0;
+                    }
+                    else if (k == SDLK_LEFT) ui_move(&ui, -1, 0, cols);
                     else if (k == SDLK_RIGHT) ui_move(&ui, 1, 0, cols);
                     else if (k == SDLK_UP) ui_move(&ui, 0, -1, cols);
                     else if (k == SDLK_DOWN) ui_move(&ui, 0, 1, cols);
@@ -3250,6 +3443,10 @@ int main(int argc, char **argv) {
         radio_poll();
         weather_poll(&cfg);
         cards_poll(&cfg);
+        ui.ambient_anim += ((ui.ambient ? 1.0f : 0.0f) -
+                            ui.ambient_anim) * 0.14f;
+        if (fabsf((ui.ambient ? 1.0f : 0.0f) - ui.ambient_anim) < 0.01f)
+            ui.ambient_anim = ui.ambient ? 1.0f : 0.0f;
         if (cards_dirty_rail) {
             cards_dirty_rail = 0;
             char cur[512] = "";
