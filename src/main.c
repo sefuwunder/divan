@@ -2,10 +2,10 @@
  *
  * Single C file, SDL2 + sqlite3 + stb_image. Designed for an
  * Xbox controller on a TV: full-screen coverart grid, category rail,
- * on-screen search keyboard, launch-and-return. Idle CPU is ~zero:
- * the event loop sleeps in SDL_WaitEventTimeout and only renders while
- * an animation is settling. Coverart is decoded once, downscaled to
- * tile size, and kept in a capped LRU texture cache.
+ * on-screen search keyboard, launch-and-return. Coverart is decoded
+ * once, downscaled to tile size, and kept in a capped LRU texture
+ * cache. An animated night-sky starfield (stars=0 in config to
+ * disable) redraws at ~20fps; without it idle CPU is ~zero.
  *
  * Keys / pad:  D-pad + left stick move, A/Enter launch, B/Esc back,
  * LB/RB (or Tab) switch category, X favorite, Y search, Start quit.
@@ -17,15 +17,15 @@
  * (setup screen, radio_playlist= in
  * config, or --radio FILE; otherwise ~/.config/divan/radio.m3u,
  * ~/gaming-radio.m3u, ~/Music/gaming-radio.m3u, ~/radio.m3u are
- * tried). Stations appear under Radio + per-group rail entries with
+ * tried). Stations appear under the Radio rail entry with
  * generated tile graphics (or a tvg-logo image when the playlist
  * names one: local files load directly, http(s) logos are fetched
  * with curl into ~/.cache/divan/logos/ in the background and swap in
  * when they land; radio_logos=0 in config disables fetching).
  * Playback is mpv (mpv_bin= in config): A/Enter plays or
  * pauses the focused station, B/Esc stops playback before going
- * back, LT/RT (or +/-) volume, Space pause/resume. Launching a game
- * stops the radio.
+ * back, LT/RT (or +/-) volume, Space pause/resume. Radio keeps
+ * playing into games; stop it with B first for game audio only.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <SDL.h>
@@ -113,6 +113,7 @@ typedef struct {
     char *radio_playlist; /* .m3u path, NULL = auto-discover */
     char *mpv_bin;        /* mpv */
     int radio_logos;      /* fetch tvg-logo URLs with curl */
+    int stars;            /* animated night-sky background */
     int fullscreen;
     int tile_w;           /* cover tile width px at 1080p scale */
 } Config;
@@ -136,6 +137,7 @@ static void config_defaults(Config *c) {
     c->radio_playlist = NULL;
     c->mpv_bin = xstrdup("mpv");
     c->radio_logos = 1;
+    c->stars = 1;
     c->fullscreen = 1;
     c->tile_w = 220;
 }
@@ -177,6 +179,7 @@ static void config_load(Config *c) {
             c->radio_playlist = NULL;
         }
         if (!strcmp(key, "radio_logos")) c->radio_logos = atoi(val);
+        else if (!strcmp(key, "stars")) c->stars = atoi(val);
         if (!strcmp(key, "fullscreen")) c->fullscreen = atoi(val);
         if (!strcmp(key, "tile_w")) c->tile_w = atoi(val);
     }
@@ -1564,9 +1567,63 @@ static const char *OSK_ROWS[] = {
 #define OSK_COLS 10
 #define OSK_ROWS_N 4
 
+/* deterministic night sky: hashed star positions, slow drift,
+ * sine twinkle, an occasional shooting star. Drawn over the bg,
+ * under everything else; opaque panels cover it where they sit. */
+static void draw_stars(int W, int H) {
+    double t = SDL_GetTicks() / 1000.0;
+    int n = W * H / 9000;
+    if (n > 420) n = 420;
+    for (int i = 0; i < n; i++) {
+        unsigned h = (unsigned)i * 2654435761u;
+        h ^= h >> 15;
+        int x = (int)(h % (unsigned)W);
+        int y = (int)((h >> 8) % (unsigned)H);
+        double depth = ((h >> 16) % 100) / 100.0; /* 0 far .. 1 near */
+        x = (x + (int)(t * (1.0 + depth * 3.0))) % W;
+        double phase = ((h >> 20) % 628) / 100.0;
+        double speed = 0.4 + ((h >> 24) % 100) / 60.0;
+        double tw = 0.55 + 0.45 * sin(t * speed + phase);
+        double bright = (0.25 + 0.75 * depth) * tw;
+        /* warm-white to cool-white by hash */
+        int warm = (int)((h >> 28) & 1);
+        SDL_Color c = {
+            (Uint8)(COL_BG.r + bright * (warm ? 205 : 175)),
+            (Uint8)(COL_BG.g + bright * (warm ? 195 : 195)),
+            (Uint8)(COL_BG.b + bright * (warm ? 170 : 220)), 255};
+        int sz = depth > 0.85 ? 3 : depth > 0.55 ? 2 : 1;
+        fill_rect(x, y, sz, sz, c);
+        if (depth > 0.92 && tw > 0.92) { /* sparkle cross */
+            fill_rect(x - 3, y + 1, 3, 1, c);
+            fill_rect(x + 3, y + 1, 3, 1, c);
+            fill_rect(x + 1, y - 3, 1, 3, c);
+            fill_rect(x + 1, y + 3, 1, 3, c);
+        }
+    }
+    /* shooting star: one every ~9s, 0.7s flight, hashed path */
+    double cycle = fmod(t, 9.0);
+    unsigned sh = (unsigned)(t / 9.0) * 2246822519u;
+    sh ^= sh >> 13;
+    if (cycle < 0.7) {
+        double k = cycle / 0.7;
+        int sx = (int)((sh % 60) / 100.0 * W) + (int)(k * W * 0.35);
+        int sy = (int)(((sh >> 8) % 35) / 100.0 * H) +
+                 (int)(k * H * 0.16);
+        double fade = sin(k * 3.14159);
+        for (int j = 0; j < 26; j++) {
+            double a = fade * (1.0 - j / 26.0);
+            SDL_Color c = {(Uint8)(COL_BG.r + a * 200),
+                           (Uint8)(COL_BG.g + a * 200),
+                           (Uint8)(COL_BG.b + a * 215), 255};
+            fill_rect(sx - j * 3, sy - (int)(j * 1.4), 3, 2, c);
+        }
+    }
+}
+
 static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
     SDL_SetRenderDrawColor(ren, COL_BG.r, COL_BG.g, COL_BG.b, 255);
     SDL_RenderClear(ren);
+    if (cfg->stars) draw_stars(W, H);
     float scale = H / 1080.0f;
     if (scale < 0.5f) scale = 0.5f;
     int margin = (int)(64 * scale);
@@ -2420,7 +2477,8 @@ int main(int argc, char **argv) {
         int animating = ui.focus_anim < 1.0f;
         SDL_Event ev;
         int got = animating ? SDL_PollEvent(&ev)
-                            : SDL_WaitEventTimeout(&ev, 250);
+                            : SDL_WaitEventTimeout(&ev,
+                                                   cfg.stars ? 50 : 250);
         if (got) {
             do {
                 switch (ev.type) {
