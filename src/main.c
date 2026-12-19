@@ -526,6 +526,15 @@ static LogoFetch logo_fetches[64];
 static int nlogo_fetches = 0;
 static int logo_tried[4096]; /* game indices already attempted this run */
 
+/* library is about to be rebuilt (setup reload): in-flight fetches
+ * still write their cache files, but their game indices no longer
+ * name the same stations, and logo_tried indices are stale too */
+static void logos_forget(void) {
+    for (int i = 0; i < nlogo_fetches; i++)
+        logo_fetches[i].game_idx = -1;
+    memset(logo_tried, 0, sizeof logo_tried);
+}
+
 static void logos_kick(const Config *c) {
     if (!c->radio_logos || !bin_found("curl")) return;
     int active = 0;
@@ -575,25 +584,30 @@ static void logos_kick(const Config *c) {
     }
 }
 
-/* reap finished logo fetches; swap art in; start queued ones */
+/* reap finished logo fetches, compacting the table so the cap is on
+ * concurrent fetches, not lifetime fetches; swap art in; start queued */
 static void logos_poll(const Config *c) {
     int changed = 0;
     for (int i = 0; i < nlogo_fetches; i++) {
         LogoFetch *lf = &logo_fetches[i];
-        if (lf->pid <= 0) continue;
         int status = 0;
-        if (waitpid(lf->pid, &status, WNOHANG) != lf->pid) continue;
-        lf->pid = -1;
+        pid_t r = waitpid(lf->pid, &status, WNOHANG);
+        if (r != lf->pid && r >= 0) continue;
         changed = 1;
         struct stat st;
-        if (WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        if (r == lf->pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
             stat(lf->tmp_path, &st) == 0 && st.st_size > 0 &&
             rename(lf->tmp_path, lf->final_path) == 0) {
-            if (lf->game_idx < ngames && !games[lf->game_idx].art_path)
+            if (lf->game_idx >= 0 && lf->game_idx < ngames &&
+                !games[lf->game_idx].art_path)
                 games[lf->game_idx].art_path = xstrdup(lf->final_path);
         } else {
             unlink(lf->tmp_path);
         }
+        free(lf->tmp_path);
+        free(lf->final_path);
+        logo_fetches[i] = logo_fetches[--nlogo_fetches];
+        i--;
     }
     if (changed) logos_kick(c);
 }
@@ -1619,18 +1633,31 @@ static CardFetch card_fetches[64];
 static int ncard_fetches = 0;
 static int cards_dirty_rail = 0;
 
+/* library is about to be rebuilt (setup reload): in-flight fetches
+ * still write their cache files, but their game indices no longer
+ * name the same games, so reap them without loading */
+static void cards_forget(void) {
+    for (int i = 0; i < ncard_fetches; i++)
+        card_fetches[i].game_idx = -1;
+}
+
 static void cards_poll(const Config *cfg) {
     if (!cfg->cards) return;
-    /* reap finished fetches */
+    /* reap finished fetches, compacting the table so the cap is on
+     * concurrent fetches, not lifetime fetches */
     for (int i = 0; i < ncard_fetches; i++) {
-        if (card_fetches[i].pid <= 0) continue;
         int status;
         pid_t r = waitpid(card_fetches[i].pid, &status, WNOHANG);
         if (r == card_fetches[i].pid || r < 0) {
-            Game *g = &games[card_fetches[i].game_idx];
-            if (card_load(g) && g->card_genre) cards_dirty_rail = 1;
-            if (g->card_state == 1) g->card_state = 2;
-            card_fetches[i].pid = 0;
+            int idx = card_fetches[i].game_idx;
+            if (idx >= 0 && idx < ngames) {
+                Game *g = &games[idx];
+                if (card_load(g) && g->card_genre)
+                    cards_dirty_rail = 1;
+                if (g->card_state == 1) g->card_state = 2;
+            }
+            card_fetches[i] = card_fetches[--ncard_fetches];
+            i--;
         }
     }
     int active = 0;
@@ -1885,6 +1912,7 @@ static const char *wx_condition(void) {
     }
 }
 static double wx_next_fetch = 0;
+static pid_t wx_fetch_pid = -1;
 
 static double now_sec(void) { return SDL_GetTicks() / 1000.0; }
 
@@ -1958,11 +1986,16 @@ static void weather_fetch(const Config *cfg) {
         execlp("sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
-    /* reaped by the SIGCHLD-ignoring wait in radio_poll / launch */
+    wx_fetch_pid = pid; /* reaped in weather_poll */
 }
 
-static void weather_poll(const Config *cfg) {
-    if (!cfg->weather) return;
+/* enabled separately from cfg->weather: the ambient screen shows
+ * current conditions even when the sky itself ignores weather */
+static void weather_poll(const Config *cfg, int enabled) {
+    if (wx_fetch_pid > 0 &&
+        waitpid(wx_fetch_pid, NULL, WNOHANG) != 0)
+        wx_fetch_pid = -1;
+    if (!enabled || wx_fetch_pid > 0) return;
     double t = now_sec();
     if (t < wx_next_fetch) return;
     wx_next_fetch = t + 30 * 60;
@@ -2803,7 +2836,7 @@ static const char *PATH_OSK_ROWS[] = {
 static int run_onboarding(Config *cfg, SDL_Window *win,
                           SDL_GameController **pad) {
     detect_paths(cfg);
-    weather_poll(cfg);
+    weather_poll(cfg, cfg->weather);
     SetupField fields[] = {
         {"Lutris data directory", "contains pga.db and coverart/",
          &cfg->lutris_data, NULL, 0},
@@ -3295,6 +3328,8 @@ int main(int argc, char **argv) {
                                     SDL_DestroyTexture(games[i].tex);
                             }
                             radio_stop();
+                            cards_forget();
+                            logos_forget();
                             ngames = 0;
                             nrail = 0;
                             load_lutris(&cfg);
@@ -3375,6 +3410,8 @@ int main(int argc, char **argv) {
                             if (games[i].tex)
                                 SDL_DestroyTexture(games[i].tex);
                         radio_stop();
+                        cards_forget();
+                        logos_forget();
                         ngames = 0;
                         nrail = 0;
                         load_lutris(&cfg);
@@ -3441,7 +3478,7 @@ int main(int argc, char **argv) {
             } while (SDL_PollEvent(&ev));
         }
         radio_poll();
-        weather_poll(&cfg);
+        weather_poll(&cfg, cfg.weather || ui.ambient);
         cards_poll(&cfg);
         ui.ambient_anim += ((ui.ambient ? 1.0f : 0.0f) -
                             ui.ambient_anim) * 0.14f;
@@ -3470,8 +3507,9 @@ int main(int argc, char **argv) {
                 last_trig = now;
             }
         }
-        /* left stick with repeat delay */
-        if (pad) {
+        /* left stick with repeat delay (swallowed while ambient,
+         * like the buttons; LT/RT volume stays live) */
+        if (pad && !ui.ambient) {
             Uint32 now = SDL_GetTicks();
             Sint16 ax = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
             Sint16 ay = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
