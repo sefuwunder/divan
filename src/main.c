@@ -116,6 +116,7 @@ typedef struct {
     int stars;            /* animated night-sky background */
     int sky_realtime;     /* sky colour follows local time of day */
     int weather;          /* sky conditions follow live weather */
+    int cards;            /* encyclopedia data cards (Wikipedia) */
     char *weather_lat;    /* optional; else IP geolocation */
     char *weather_lon;
     int fullscreen;
@@ -144,6 +145,7 @@ static void config_defaults(Config *c) {
     c->stars = 1;
     c->sky_realtime = 1;
     c->weather = 1;
+    c->cards = 1;
     c->weather_lat = NULL;
     c->weather_lon = NULL;
     c->fullscreen = 1;
@@ -190,6 +192,7 @@ static void config_load(Config *c) {
         else if (!strcmp(key, "stars")) c->stars = atoi(val);
         else if (!strcmp(key, "sky_realtime")) c->sky_realtime = atoi(val);
         else if (!strcmp(key, "weather")) c->weather = atoi(val);
+        else if (!strcmp(key, "cards")) c->cards = atoi(val);
         else if (!strcmp(key, "weather_lat")) {
             free(c->weather_lat);
             c->weather_lat = xstrdup(val);
@@ -218,6 +221,11 @@ typedef struct Game {
     int is_radio;
     char *radio_url, *radio_group, *radio_logo_url;
     char *art_path;       /* resolved coverart file or NULL */
+    char *card_extract;   /* encyclopedia summary or NULL */
+    char *card_genre;     /* comma-separated genres or NULL */
+    char *card_developer;
+    int card_year;
+    int card_state;       /* 0 unknown, 1 fetching, 2 loaded/none */
     SDL_Texture *tex;     /* cover texture (LRU cached) */
     SDL_Texture *label;   /* name label texture */
     int label_w;
@@ -1444,6 +1452,235 @@ static void draw_radio_tile(Game *g, SDL_Rect r, int playing, int paused) {
     }
 }
 
+
+/* ---- data cards: Wikipedia extract + Wikidata genre/developer ----
+ * Fetched in the background by an embedded python3 helper (written to
+ * ~/.cache/divan/fetch-card.py), cached per game at
+ * ~/.cache/divan/cards/<hash>.json. Open sources only: Wikipedia
+ * (CC BY-SA) and Wikidata (CC0). A miss caches {} so it is not
+ * retried every run. */
+static int bin_found(const char *name);
+static const char *CARD_HELPER =
+
+    "#!/usr/bin/env python3\n"
+    "# divan data-card fetcher: Wikipedia extract + Wikidata genre/developer.\n"
+    "# Usage: fetch-card.py \"Game Name\" outfile.json\n"
+    "import json, sys, urllib.parse, urllib.request\n"
+    "\n"
+    "UA = {\"User-Agent\": \"divan-couch-ui/1.0 (personal game library)\"}\n"
+    "\n"
+    "def get(url):\n"
+    "    req = urllib.request.Request(url, headers=UA)\n"
+    "    with urllib.request.urlopen(req, timeout=15) as r:\n"
+    "        return json.load(r)\n"
+    "\n"
+    "def main():\n"
+    "    name, out = sys.argv[1], sys.argv[2]\n"
+    "    card = {}\n"
+    "    try:\n"
+    "        q = urllib.parse.quote(name + \" video game\")\n"
+    "        d = get(\"https://en.wikipedia.org/w/api.php?action=query\"\n"
+    "                \"&format=json&generator=search&gsrsearch=\" + q +\n"
+    "                \"&gsrlimit=1&prop=extracts|pageprops&exintro=1\"\n"
+    "                \"&explaintext=1&exsentences=3\")\n"
+    "        pages = d.get(\"query\", {}).get(\"pages\", {})\n"
+    "        page = next(iter(pages.values()), {})\n"
+    "        title = page.get(\"title\", \"\")\n"
+    "        extract = (page.get(\"extract\") or \"\").strip()\n"
+    "        # require some title overlap so wrong articles don't stick\n"
+    "        norm = lambda s: \"\".join(c for c in s.lower() if c.isalnum())\n"
+    "        digits = lambda s: [c for c in s if c.isdigit()]\n"
+    "        if title and digits(name) == digits(title) and \\\n"
+    "           (norm(name)[:12] in norm(title) or\n"
+    "            norm(title)[:12] in norm(name)):\n"
+    "            card[\"title\"] = title\n"
+    "            card[\"extract\"] = extract[:900]\n"
+    "            card[\"url\"] = \"https://en.wikipedia.org/wiki/\" + \\\n"
+    "                urllib.parse.quote(title.replace(\" \", \"_\"))\n"
+    "            qid = page.get(\"pageprops\", {}).get(\"wikibase_item\")\n"
+    "            if qid:\n"
+    "                e = get(\"https://www.wikidata.org/wiki/Special:\"\n"
+    "                        \"EntityData/\" + qid + \".json\")\n"
+    "                claims = e[\"entities\"][qid].get(\"claims\", {})\n"
+    "                def ids(prop):\n"
+    "                    out_ids = []\n"
+    "                    for c in claims.get(prop, []):\n"
+    "                        try:\n"
+    "                            out_ids.append(c[\"mainsnak\"][\"datavalue\"]\n"
+    "                                           [\"value\"][\"id\"])\n"
+    "                        except Exception:\n"
+    "                            pass\n"
+    "                    return out_ids\n"
+    "                genre_ids, dev_ids = ids(\"P136\"), ids(\"P178\")\n"
+    "                want = genre_ids + dev_ids\n"
+    "                if want:\n"
+    "                    lab = get(\"https://www.wikidata.org/w/api.php\"\n"
+    "                              \"?action=wbgetentities&format=json\"\n"
+    "                              \"&props=labels&languages=en&ids=\" +\n"
+    "                              \"|\".join(want))\n"
+    "                    ents = lab.get(\"entities\", {})\n"
+    "                    def label(i):\n"
+    "                        return ents.get(i, {}).get(\"labels\", {}) \\\n"
+    "                            .get(\"en\", {}).get(\"value\", \"\")\n"
+    "                    card[\"genre\"] = \", \".join(\n"
+    "                        x for x in (label(i) for i in genre_ids) if x)\n"
+    "                    card[\"developer\"] = \", \".join(\n"
+    "                        x for x in (label(i) for i in dev_ids) if x)\n"
+    "                for c in claims.get(\"P577\", []):\n"
+    "                    try:\n"
+    "                        t = c[\"mainsnak\"][\"datavalue\"][\"value\"][\"time\"]\n"
+    "                        card[\"year\"] = int(t[1:5])\n"
+    "                        break\n"
+    "                    except Exception:\n"
+    "                        pass\n"
+    "    except Exception:\n"
+    "        card = {}\n"
+    "    with open(out, \"w\") as f:\n"
+    "        json.dump(card, f)\n"
+    "\n"
+    "if __name__ == \"__main__\":\n"
+    "    main()\n";
+
+static void cards_dir(char *out, size_t n) {
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && *xdg) snprintf(out, n, "%s/divan/cards", xdg);
+    else snprintf(out, n, "%s/.cache/divan/cards", home_dir());
+}
+
+static void card_path(Game *g, char *out, size_t n) {
+    char dir[1000];
+    cards_dir(dir, sizeof dir);
+    unsigned long h = 5381;
+    for (const char *p = g->name; *p; p++) h = h * 33 + (unsigned char)*p;
+    snprintf(out, n, "%s/%08lx.json", dir, h & 0xffffffffUL);
+}
+
+/* extract a JSON string value, unescaping the common sequences */
+static char *json_str(const char *js, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\": \"", key);
+    const char *p = strstr(js, pat);
+    if (!p) {
+        snprintf(pat, sizeof pat, "\"%s\":\"", key);
+        p = strstr(js, pat);
+        if (!p) return NULL;
+    }
+    p += strlen(pat);
+    char *out = malloc(strlen(p) + 1);
+    char *w = out;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n' || *p == 't') *w++ = ' ';
+            else if (*p == 'u') {
+                /* \uXXXX: keep ASCII, drop the rest */
+                unsigned cp = 0;
+                for (int i = 1; i <= 4 && isxdigit((unsigned char)p[i]); i++)
+                    cp = cp * 16 + (isdigit((unsigned char)p[i])
+                                        ? p[i] - '0'
+                                        : (tolower((unsigned char)p[i]) - 'a' + 10));
+                p += 4;
+                if (cp >= 32 && cp < 127) *w++ = (char)cp;
+            } else *w++ = *p;
+            p++;
+        } else {
+            /* keep UTF-8 bytes; the ASCII atlas shows ? for them */
+            *w++ = *p++;
+        }
+    }
+    *w = 0;
+    if (!*out) { free(out); return NULL; }
+    return out;
+}
+
+static int card_load(Game *g) {
+    char path[1100];
+    card_path(g, path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char js[8192];
+    size_t n = fread(js, 1, sizeof js - 1, f);
+    fclose(f);
+    js[n] = 0;
+    free(g->card_extract);
+    free(g->card_genre);
+    free(g->card_developer);
+    g->card_extract = json_str(js, "extract");
+    g->card_genre = json_str(js, "genre");
+    g->card_developer = json_str(js, "developer");
+    const char *y = strstr(js, "\"year\":");
+    g->card_year = y ? atoi(y + 7) : 0;
+    g->card_state = 2;
+    return 1;
+}
+
+typedef struct { pid_t pid; int game_idx; } CardFetch;
+static CardFetch card_fetches[64];
+static int ncard_fetches = 0;
+static int cards_dirty_rail = 0;
+
+static void cards_poll(const Config *cfg) {
+    if (!cfg->cards) return;
+    /* reap finished fetches */
+    for (int i = 0; i < ncard_fetches; i++) {
+        if (card_fetches[i].pid <= 0) continue;
+        int status;
+        pid_t r = waitpid(card_fetches[i].pid, &status, WNOHANG);
+        if (r == card_fetches[i].pid || r < 0) {
+            Game *g = &games[card_fetches[i].game_idx];
+            if (card_load(g) && g->card_genre) cards_dirty_rail = 1;
+            if (g->card_state == 1) g->card_state = 2;
+            card_fetches[i].pid = 0;
+        }
+    }
+    int active = 0;
+    for (int i = 0; i < ncard_fetches; i++)
+        if (card_fetches[i].pid > 0) active++;
+    if (active >= 3) return;
+    /* load cached cards, queue missing ones */
+    for (int i = 0; i < ngames && active < 3; i++) {
+        Game *g = &games[i];
+        if (g->is_radio || g->card_state) continue;
+        if (card_load(g)) {
+            if (g->card_genre) cards_dirty_rail = 1;
+            continue;
+        }
+        if (!bin_found("python3")) { g->card_state = 2; continue; }
+        char dir[1000], helper[1100], out[1100], cmd[2400];
+        cards_dir(dir, sizeof dir);
+        snprintf(helper, sizeof helper, "%s/../fetch-card.py", dir);
+        card_path(g, out, sizeof out);
+        snprintf(cmd, sizeof cmd, "mkdir -p '%s'", dir);
+        if (system(cmd) != 0) {}
+        if (!file_exists(helper)) {
+            FILE *f = fopen(helper, "w");
+            if (!f) { g->card_state = 2; continue; }
+            fputs(CARD_HELPER, f);
+            fclose(f);
+        }
+        g->card_state = 1;
+        pid_t pid = fork();
+        if (pid == 0) {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+            }
+            execlp("python3", "python3", helper, g->name, out,
+                   (char *)NULL);
+            _exit(127);
+        }
+        if (pid > 0 && ncard_fetches < 64) {
+            card_fetches[ncard_fetches].pid = pid;
+            card_fetches[ncard_fetches].game_idx = i;
+            ncard_fetches++;
+            active++;
+        } else {
+            g->card_state = 2;
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* UI state                                                            */
 
@@ -1506,7 +1743,20 @@ static int game_in_category(Game *g, const char *cat) {
             p = comma + 1;
         }
     }
-    if (!g->is_radio && g->platform && !strcmp(g->platform, cat)) return 1;
+    if (!g->is_radio && g->card_genre) {
+        /* genre rail entry (capitalised label, stored lowercase) */
+        char *copy = xstrdup(g->card_genre);
+        int hit = 0;
+        for (char *tok = strtok(copy, ","); tok && !hit;
+             tok = strtok(NULL, ",")) {
+            while (*tok == ' ') tok++;
+            if (strlen(tok) == strlen(cat) &&
+                !strcasecmp(tok, cat))
+                hit = 1;
+        }
+        free(copy);
+        if (hit) return 1;
+    }
     return 0;
 }
 
@@ -1552,7 +1802,7 @@ static void build_rail(void) {
     rail_add("All Games");
     build_radio_genres();
     if (nradio_genres) rail_add("Radio");
-    /* lutris categories, then platforms with >= 3 games */
+    /* lutris categories, then genres from data cards (>= 2 games) */
     for (int i = 0; i < ngames; i++) {
         if (!games[i].categories || games[i].is_retroarch ||
             games[i].is_radio) continue;
@@ -1562,13 +1812,26 @@ static void build_rail(void) {
         free(copy);
     }
     for (int i = 0; i < ngames; i++) {
-        const char *p = games[i].platform;
-        if (!p || !*p || games[i].is_retroarch || games[i].is_radio)
-            continue;
-        int n = 0;
-        for (int j = 0; j < ngames; j++)
-            if (games[j].platform && !strcmp(games[j].platform, p)) n++;
-        if (n >= 3) rail_add(p);
+        if (!games[i].card_genre || games[i].is_radio) continue;
+        char *copy = xstrdup(games[i].card_genre);
+        for (char *tok = strtok(copy, ","); tok;
+             tok = strtok(NULL, ",")) {
+            while (*tok == ' ') tok++;
+            if (!*tok) continue;
+            int n = 0;
+            for (int j = 0; j < ngames; j++)
+                if (games[j].card_genre &&
+                    strstr(games[j].card_genre, tok))
+                    n++;
+            if (n >= 2) {
+                /* capitalise first letter for the rail */
+                char label[256];
+                snprintf(label, sizeof label, "%s", tok);
+                label[0] = toupper((unsigned char)label[0]);
+                rail_add(label);
+            }
+        }
+        free(copy);
     }
 }
 
@@ -1910,7 +2173,9 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
     int cols = (W - grid_x - margin + gap) / (tile_w + gap);
     if (cols < 1) cols = 1;
     int grid_y = header_h;
-    int bottom_h = footer_h + (int)(150 * scale);
+    int have_card = ui->nview > 0 &&
+                    games[ui->view[ui->focus]].card_extract;
+    int bottom_h = footer_h + (int)((have_card ? 252 : 150) * scale);
     int grid_h = H - header_h - bottom_h;
     int row_h = tile_h + label_h + gap;
 
@@ -2049,8 +2314,60 @@ static void draw_frame(const Config *cfg, UI *ui, int W, int H) {
             snprintf(tmp, sizeof tmp, "  ·  %.1f h played", g->playtime_h);
             strncat(meta, tmp, sizeof meta - strlen(meta) - 1);
         }
-        draw_text(&font_meta, meta, margin, meta_y + (int)(52 * scale),
-                  COL_MUTED);
+        if (g->card_genre) {
+            char tmp[300];
+            snprintf(tmp, sizeof tmp, "%s%s", meta[0] ? "  |  " : "",
+                     g->card_genre);
+            strncat(meta, tmp, sizeof meta - strlen(meta) - 1);
+        }
+        if (g->card_developer) {
+            char tmp[200];
+            snprintf(tmp, sizeof tmp, "  |  %s", g->card_developer);
+            strncat(meta, tmp, sizeof meta - strlen(meta) - 1);
+        }
+        {
+            SDL_Rect clip = {margin, meta_y + (int)(52 * scale),
+                             W - 2 * margin, (int)(34 * scale)};
+            SDL_RenderSetClipRect(ren, &clip);
+            draw_text(&font_meta, meta, margin,
+                      meta_y + (int)(52 * scale), COL_MUTED);
+            SDL_RenderSetClipRect(ren, NULL);
+        }
+        if (g->card_extract) {
+            /* word-wrap extract to 3 lines */
+            int max_w = W - 2 * margin;
+            int ly = meta_y + (int)(96 * scale);
+            const char *p = g->card_extract;
+            for (int line = 0; line < 3 && *p; line++) {
+                char buf[512];
+                size_t n = 0;
+                const char *last_space = NULL;
+                size_t last_n = 0;
+                while (p[n] && n < sizeof buf - 1) {
+                    buf[n] = p[n];
+                    buf[n + 1] = 0;
+                    if (p[n] == ' ') {
+                        last_space = p + n;
+                        last_n = n;
+                    }
+                    if (text_width(&font_hint, buf) > max_w) break;
+                    n++;
+                }
+                if (p[n] && last_space && last_n > 0) {
+                    buf[last_n] = 0;
+                    p = last_space + 1;
+                } else {
+                    p += n;
+                    while (*p == ' ') p++;
+                }
+                if (line == 2 && *p) {
+                    size_t m = strlen(buf);
+                    if (m > 3) strcpy(buf + m - 3, "...");
+                }
+                draw_text(&font_hint, buf, margin, ly, COL_TEXT);
+                ly += (int)(30 * scale);
+            }
+        }
     }
 
     /* now playing bar */
@@ -2204,12 +2521,13 @@ static void config_save(const Config *c) {
             "tile_w=%d\n"
             "stars=%d\n"
             "sky_realtime=%d\n"
-            "weather=%d\n",
+            "weather=%d\n"
+            "cards=%d\n",
             c->lutris_data, c->lutris_config, c->retroarch_dir,
             c->retroarch_bin, c->lutris_bin,
             c->radio_playlist ? c->radio_playlist : "", c->mpv_bin,
             c->fullscreen, c->tile_w, c->stars, c->sky_realtime,
-            c->weather);
+            c->weather, c->cards);
     if (c->weather_lat) fprintf(f, "weather_lat=%s\n", c->weather_lat);
     if (c->weather_lon) fprintf(f, "weather_lon=%s\n", c->weather_lon);
     fclose(f);
@@ -2332,8 +2650,11 @@ static int run_onboarding(Config *cfg, SDL_Window *win,
         {"Sky follows weather",
          "live clouds, rain, snow and fog (Open-Meteo, IP location)",
          NULL, &cfg->weather, 5},
+        {"Game data cards",
+         "Wikipedia/Wikidata summary, genre and developer per game",
+         NULL, &cfg->cards, 5},
     };
-    const int nfields = 10;
+    const int nfields = 11;
     int focus = 0, editing = 0, osk_x = 0, osk_y = 0, upper = 0;
     char buf[1024] = "";
     int frames = 0;
@@ -2439,7 +2760,7 @@ static int run_onboarding(Config *cfg, SDL_Window *win,
                   "Detected paths are pre-filled.",
                   margin, y, COL_MUTED);
         y += (int)(72 * scale);
-        int row_h = (int)(74 * scale);
+        int row_h = (int)(68 * scale);
         for (int i = 0; i < nfields; i++) {
             int ry = y + i * row_h;
             if (i == focus)
@@ -2599,7 +2920,6 @@ int main(int argc, char **argv) {
             struct timespec ts = {0, 200000000};
             nanosleep(&ts, NULL);
             radio_poll();
-        weather_poll(&cfg);
         logos_poll(&cfg);
             if (radio_title[0]) break;
         }
@@ -2928,6 +3248,18 @@ int main(int argc, char **argv) {
             } while (SDL_PollEvent(&ev));
         }
         radio_poll();
+        weather_poll(&cfg);
+        cards_poll(&cfg);
+        if (cards_dirty_rail) {
+            cards_dirty_rail = 0;
+            char cur[512] = "";
+            if (nrail) snprintf(cur, sizeof cur, "%s", rail[ui.cat]);
+            build_rail();
+            for (int i = 0; i < nrail; i++)
+                if (!strcmp(rail[i], cur)) ui.cat = i;
+            if (ui.cat >= nrail) ui.cat = 0;
+            rebuild_view(&ui);
+        }
         /* LT/RT volume with repeat delay */
         if (pad) {
             static Uint32 last_trig = 0;
